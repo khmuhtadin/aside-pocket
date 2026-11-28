@@ -165,6 +165,12 @@ Roles: `user`, `assistant`, `toolResult`, `turn-lifecycle`, `system-message`, `s
 
 The bridge keeps `user`, `steering` and `assistant` text plus one line per tool call, and drops everything else.
 
+### Saved and ephemeral sessions
+
+`aside settings get` -> `{"accountId":0,"defaultProfileId":null,"defaultProfileSelector":null,"saveSessions":false}`.
+
+With `saveSessions:false`, CLI sessions are `ephemeral:true`: they stay off the Aside chat list, and the daemon **deletes** one 15 minutes after it reaches a terminal status (`EPHEMERAL_SESSION_RETENTION_MS = 9e5`; statuses idle, errored, interrupted, aborted). A task started from the phone then disappeared from Pocket and from Aside once it finished, and later reads returned `Session not found`. So the bridge runs `aside settings save-sessions enable` at startup when it finds `saveSessions:false`, and logs `CLI save-sessions: on | enabled | failed: …`. Sessions purged before that cannot be recovered.
+
 ### Child sessions
 
 `aside.sessions.childSessions(parentId, {triggeredBy?})` returns summaries with `parentId` set and one of two triggers:

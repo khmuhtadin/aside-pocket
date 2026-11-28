@@ -26,15 +26,35 @@ export function mapSession(raw, suspension) {
   }
 }
 
+// subagent summary from the detail repl -> {id, title, profile, model, status, createdAt, updatedAt}
+export function mapAgent(raw) {
+  return {
+    id: raw.id,
+    title: raw.title,
+    profile: raw.profile ?? null,
+    model: raw.model ?? null,
+    toolCallId: raw.toolCallId ?? null,
+    summary: raw.summary ?? null,
+    status: raw.suspended ? 'waiting' : STATUS[raw.status] || raw.status || null,
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+  }
+}
+
 const REPL_TITLE = 'Aside CLI REPL'
 
-// `session list --json` output + [{id, suspension}] -> [Session] newest first
-export function mapSessionList(listJson, suspended) {
+// `session list --json` output + {suspended: [{id, suspension}], runs: [raw routine run]} -> [Session] newest first.
+// A bare [{id, suspension}] array is accepted too (no routine runs).
+export function mapSessionList(listJson, extra) {
+  const { suspended = [], runs = [] } = Array.isArray(extra) ? { suspended: extra } : extra || {}
   const byId = new Map(suspended.map((s) => [s.id, s.suspension]))
-  return listJson.sessions
+  const roots = listJson.sessions
     .filter((raw) => !(raw.ephemeral && raw.title === REPL_TITLE)) // our own `aside repl` calls show up for a moment
     .map((raw) => mapSession(raw, byId.get(raw.id)))
-    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+  const seen = new Set(roots.map((s) => s.id))
+  // routine runs are child sessions: in neither session list, but Aside notifies about them
+  const kids = runs.filter((raw) => !seen.has(raw.id)).map((raw) => mapSession(raw, raw.suspension))
+  return [...roots, ...kids].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
 }
 
 export function filterSessions(sessions, filter, limit) {

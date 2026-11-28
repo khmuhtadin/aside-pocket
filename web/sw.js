@@ -1,5 +1,5 @@
 // App shell cache + push. Never touches /api/*.
-const CACHE = 'aside-pocket-v1';
+const CACHE = 'aside-pocket-v2';
 const SHELL = [
   '/',
   '/index.html',

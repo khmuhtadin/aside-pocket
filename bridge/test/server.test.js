@@ -1,3 +1,4 @@
+import './isolate-data-dir.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -192,6 +193,13 @@ function fakeAside() {
       if (code.includes('sessions.update')) return ok(replOut(true))
       if (code.includes('sessions.messages')) return ok(replOut({ suspension: null, messages: [{ role: 'user', text: 'hi', ts: 1 }], more: true }))
       if (code.includes('attachBrowserTab')) return ok(replOut(state.tabOpen ? Buffer.from('jpeg bytes').toString('base64') : null))
+      if (code.includes('runs: [...runs.values()]')) { // suspended root sessions + recent routine runs
+        const runs = state.withRuns && account === 'u2:q9'
+          ? [{ id: 'u2-run-session', projectId: null, title: 'Example routine', trigger: { type: 'routine', source: 'routine' }, status: 'idle', suspension: null,
+            readAt: '2026-01-01T00:00:00.000Z', createdAt: '2026-01-04T00:00:00.000Z', updatedAt: '2026-01-04T00:01:00.000Z' }]
+          : []
+        return ok(replOut({ suspended: [], runs }))
+      }
       if (code.includes('trigger?.type')) { // "is it a routine run?", which also tells whether the account has the session
         const id = /get\('([^']+)'\)/.exec(code)[1]
         // u2-run-session (a routine run) and u2-sub-session (a subagent) are child sessions: in no list, only u2 has them
@@ -344,6 +352,18 @@ test('push subscribe: a bad subscription is a 400', async (t) => {
   assert.equal((await post('/api/push/subscribe', { subscription: { endpoint: 'not a url', keys } })).status, 400)
   assert.equal((await post('/api/push/subscribe', { subscription: { endpoint: 'https://example.com/x' } })).status, 400)
   assert.equal((await post('/api/push/subscribe', {})).status, 400)
+})
+
+test('push status and unsubscribe: the Settings switch turns this device off', async (t) => {
+  const { post } = await startFake(t)
+  const endpoint = 'https://push.example.net/phone'
+  const keys = { p256dh: 'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4', auth: 'BTBZMqHH6r4Tts7J_aSIgg' }
+  assert.equal((await post('/api/push/subscribe', { subscription: { endpoint, keys } })).status, 200)
+  assert.deepEqual(await (await post('/api/push/status', { endpoint })).json(), { subscribed: true })
+  assert.deepEqual(await (await post('/api/push/unsubscribe', { endpoint })).json(), { ok: true, removed: true })
+  assert.deepEqual(await (await post('/api/push/status', { endpoint })).json(), { subscribed: false })
+  assert.equal((await post('/api/push/unsubscribe', {})).status, 400)
+  assert.equal((await post('/api/push/status', { endpoint: 5 })).status, 400)
 })
 
 test('models: the catalog file comes first, recent models it lacks are appended', async (t) => {
@@ -501,4 +521,37 @@ test('file: only images in an Aside session folder under the real home directory
     '/api/file?path=' + encodeURIComponent('x' + path.join(os.homedir(), '.aside/u/2/sessions/u2-mid-session/a.png')),
   ]) assert.equal((await get(bad)).status, 400, bad)
   assert.equal(reads(), 1)
+})
+
+test('routine runs (child sessions) are listed, marked as routine', async (t) => {
+  const { get, state } = await startFake(t)
+  state.withRuns = true
+  const { sessions } = await (await get('/api/sessions')).json()
+  const run = sessions.find((x) => x.id === 'u2-run-session')
+  assert.ok(run, 'routine run is in the list')
+  assert.equal(run.account, 'u2')
+  assert.equal(run.source, 'routine')
+  assert.equal(sessions[0].id, 'u2-run-session') // newest first
+})
+
+test('pin and unpin: kept in pins.json and shown on the session', async (t) => {
+  const { get, post, dir } = await startFake(t)
+  assert.deepEqual(await (await post('/api/sessions/u0-old-session/pin')).json(), { ok: true, pinned: true })
+  let list = (await (await get('/api/sessions')).json()).sessions
+  assert.equal(list.find((x) => x.id === 'u0-old-session').pinned, true)
+  assert.equal(list.find((x) => x.id === 'u0-new-session').pinned, false)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'pins.json'), 'utf8')), ['u0:u0-old-session'])
+  assert.equal(fs.statSync(path.join(dir, 'pins.json')).mode & 0o777, 0o600)
+  assert.deepEqual(await (await post('/api/sessions/u0-old-session/unpin')).json(), { ok: true, pinned: false })
+  list = (await (await get('/api/sessions')).json()).sessions
+  assert.equal(list.find((x) => x.id === 'u0-old-session').pinned, false)
+  assert.equal((await post('/api/sessions/unknownSession01/pin')).status, 404)
+})
+
+test('voice: an empty recording is a clear 400, not a Groq call', async (t) => {
+  const { base, dir } = await startFake(t)
+  const headers = { ...LOGIN, Authorization: `Bearer ${redeemPairCode(dir, createPairCode(dir))}`, 'Content-Type': 'audio/mp4' }
+  const res = await fetch(base + '/api/voice', { method: 'POST', headers, body: Buffer.alloc(40) })
+  assert.equal(res.status, 400)
+  assert.match((await res.json()).error, /no audio was recorded on the phone/)
 })

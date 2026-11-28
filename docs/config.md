@@ -11,6 +11,7 @@ Everything machine-specific is detected at install time and stored in `config.js
 | `token`, `pair.json` | bearer token, pending pairing code (hash only) |
 | `vapid.json`, `subscriptions.json` | Web Push |
 | `models.json` | model catalog built by `aside-pocket catalog` |
+| `pins.json` | pinned sessions, shared by every paired phone |
 | `env` | optional `KEY=VALUE` lines, e.g. `GROQ_API_KEY` |
 | `logs/` | bridge logs |
 | `app/` | the installed code when installed with `install.sh` (a checkout or unpacked release) |
@@ -26,11 +27,13 @@ Everything machine-specific is detected at install time and stored in `config.js
   "tailscale": "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
   "contact": "mailto:you@example.com",
   "allowRoutineRetry": false,
+  "routineRunDays": 14,
   "ntfyTopic": null
 }
 ```
 - `asideCli`, `node`, `tailscale`, `allowedLogins`, `contact` are detected when the key is missing and then written back, so a hand-written config can be partial. Detection: Aside CLI at `~/.aside/cli/Aside CLI.app/Contents/MacOS/aside`; Node at `~/.aside/runtime/bin/node` (the Node that ships with Aside; the code may rely on its version); Tailscale CLI at `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, else `/usr/local/bin/tailscale`, else `/opt/homebrew/bin/tailscale`; `allowedLogins` = the login of this node from `tailscale status --json`; `contact` = `mailto:` + that login (VAPID subject).
 - `allowRoutineRetry` (default false): when false the bridge refuses `resume`, `steer` and `queue` on routine run sessions with `403 {error:"routine retry is disabled"}` and the app shows no Retry button. When true, Retry works and the app's confirm sheet names the routine's permission mode.
+- `routineRunDays` (default 14): how many days of routine runs the inbox lists.
 - The public URL is never stored: it is `https://<this node's DNSName from tailscale status>:<httpsPort>`.
 
 ## API additions

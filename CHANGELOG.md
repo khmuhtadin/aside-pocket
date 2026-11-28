@@ -2,6 +2,26 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- Push notifications switch in Settings. Turning it off makes the bridge forget this phone, so pushes stop; turning it on subscribes again. New endpoints `POST /api/push/status` and `POST /api/push/unsubscribe`.
+- Routine runs from the last 14 days in the inbox (`routineRunDays` in `config.json`).
+- Pins: pin or unpin a session from the left swipe, next to Archive. Pins are kept on the Mac in `pins.json`, so every paired phone sees them.
+- Subagents in a thread, drawn like Aside: one bot per agent, grouped inline where they were started, with model, time and latest words, plus an agents panel.
+- Full threads: `limit` now counts text messages, with the tool steps between them, and the per-message text cap went from 4000 to 40000 characters.
+- Aside citations show as text with a small source mark instead of raw `<citation>` tags, also in push bodies.
+- Tap-to-talk voice: tap the mic, speak, tap again to send.
+
+### Changed
+
+- The bridge turns the Aside CLI setting `saveSessions` on at startup. Without it, Aside deletes CLI sessions 15 minutes after they finish, so tasks started from the phone disappeared.
+
+### Fixed
+
+- An empty recording from the phone returns a clear `400 no audio was recorded on the phone` instead of a Groq error; other Groq failures carry Groq's own reason.
+
 ## [0.1.0] - 2026-11-13
 
 First public release. Tested with Aside 1.26.x on macOS and an iPhone.

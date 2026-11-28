@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-  ID_RE, mapSessionList, filterSessions, parseExecId, unwrapRepl, queuedTexts, diffSessions, transitions,
+  ID_RE, mapSessionList, mapAgent, filterSessions, parseExecId, unwrapRepl, queuedTexts, diffSessions, transitions,
 } from '../lib.js'
 
 const fixture = (name) => fs.readFileSync(path.join(import.meta.dirname, 'fixtures', name), 'utf8')
@@ -176,4 +176,27 @@ test('quick turn: one push only when the normal running -> done path already sen
   assert.deepEqual(kinds([running], [done]), [['a', 'done']])
   assert.deepEqual(kinds([done], [done]), [])
   assert.deepEqual(kinds([ses('a', 'running', T2, { unread: false })], [done]), [['a', 'done']]) // same second: still one
+})
+
+test('routine runs are merged into the list once, newest first, with their own suspension', () => {
+  const list = JSON.parse(fixture('session-list.json'))
+  const run = { id: 'routineRun000001', title: 'Daily check', trigger: { type: 'routine', source: 'routine' }, status: 'idle', suspension: { kind: 'question' },
+    readAt: '2030-01-01T00:00:00.000Z', createdAt: '2030-01-01T00:00:00.000Z', updatedAt: '2030-01-01T00:00:00.000Z' }
+  const dup = { ...list.sessions[1], trigger: { type: 'routine' } }
+  const out = mapSessionList(list, { suspended: [], runs: [run, dup] })
+  assert.equal(out[0].id, 'routineRun000001')
+  assert.equal(out[0].source, 'routine')
+  assert.equal(out[0].status, 'waiting')
+  assert.equal(out.filter((s) => s.id === dup.id).length, 1)
+  assert.equal(mapSessionList(list, undefined).length, sessions().length)
+})
+
+test('mapAgent: status words and model', () => {
+  const base = { id: 'a', title: 'Check X', profile: 'default', model: 'openai-codex/gpt-6.1-terra', createdAt: 'c', updatedAt: 'u' }
+  assert.equal(mapAgent({ ...base, status: 'running' }).status, 'running')
+  assert.equal(mapAgent({ ...base, status: 'idle' }).status, 'done')
+  assert.equal(mapAgent({ ...base, status: 'idle', suspended: true }).status, 'waiting')
+  assert.equal(mapAgent({ ...base, status: 'errored' }).status, 'failed')
+  assert.equal(mapAgent(base).model, 'openai-codex/gpt-6.1-terra')
+  assert.equal(mapAgent({ ...base, model: undefined }).model, null)
 })

@@ -45,6 +45,20 @@ export function subscribe(subscription) {
   writeSecret(SUBS_FILE, subs);
 }
 
+// Notifications off on one device: forget its endpoint, so the bridge stops sending to it.
+// -> true when the endpoint was subscribed.
+export function unsubscribe(endpoint) {
+  const subs = readJson(SUBS_FILE, []);
+  const left = subs.filter((s) => s.endpoint !== endpoint);
+  if (left.length === subs.length) return false;
+  writeSecret(SUBS_FILE, left);
+  return true;
+}
+
+export function isSubscribed(endpoint) {
+  return readJson(SUBS_FILE, []).some((s) => s.endpoint === endpoint);
+}
+
 // ES256 JWT for the push service at `audience` (the endpoint origin).
 export function vapidJwt(audience) {
   const { publicKey: pub, privateKey: priv } = vapid();

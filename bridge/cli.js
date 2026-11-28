@@ -36,3 +36,16 @@ export function createCli(file) {
 
   return { run, start }
 }
+
+// CLI runs are ephemeral while the Aside CLI setting saveSessions is false, and the daemon deletes an ephemeral
+// session 15 minutes after it goes idle (EPHEMERAL_SESSION_RETENTION_MS = 9e5). A long task started from the phone
+// then vanished from Pocket and from Aside. Turn saving on once at startup so every phone task is kept.
+// runCli = run of createCli(). -> 'on' (already), 'enabled' (just turned on) or 'failed: …'
+export async function ensureSavedSessions(runCli) {
+  const got = await runCli(['settings', 'get'])
+  try {
+    if (got.ok && JSON.parse(got.stdout).saveSessions === true) return 'on'
+  } catch {}
+  const set = await runCli(['settings', 'save-sessions', 'enable'])
+  return set.ok ? 'enabled' : 'failed: ' + String(set.stderr || '').trim().split('\n').pop()
+}

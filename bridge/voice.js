@@ -20,6 +20,13 @@ export async function transcribe(buffer, mime) {
     headers: { Authorization: `Bearer ${key}` },
     body: form,
   });
-  if (!res.ok) throw Object.assign(new Error(`Groq responded ${res.status}`), { status: 502 });
+  if (!res.ok) {
+    // Groq's own reason (e.g. "could not process file"), never the key
+    let reason = '';
+    try {
+      reason = String((await res.json()).error?.message || '').slice(0, 160);
+    } catch {}
+    throw Object.assign(new Error(`Groq responded ${res.status}${reason ? ': ' + reason : ''}`), { status: 502 });
+  }
   return (await res.json()).text;
 }

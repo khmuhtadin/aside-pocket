@@ -4,12 +4,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { createCli } from './cli.js'
+import { createCli, ensureSavedSessions } from './cli.js'
 import { DATA_DIR, loadConfig } from './config.js'
 import { redeemPairCode, checkToken } from './auth.js'
 import {
   ID_RE, EFFORTS, hasValue, mapSession, mapSessionList, filterSessions,
-  parseExecId, unwrapRepl, queuedTexts, diffSessions, transitions,
+  parseExecId, unwrapRepl, mapAgent, queuedTexts, diffSessions, transitions,
 } from './lib.js'
 
 const WEB_DIR = path.join(import.meta.dirname, '..', 'web')
@@ -29,9 +29,32 @@ const TYPES = {
 }
 
 // Fixed repl snippets. __ID__ is replaced with a session id that already passed ID_RE.
+// suspension of every root session (paged: list() gives at most 200) and the recent routine runs,
+// which are child sessions and so in neither session list
 const REPL_SUSPENDED = `
 const has = (v) => Boolean(v) && (typeof v !== 'object' || Object.keys(v).length > 0);
-console.log(JSON.stringify(aside.sessions.list({ limit: 200 }).filter((s) => has(s.suspension)).map((s) => ({ id: s.id, suspension: s.suspension }))));`
+const roots = [];
+for (let cursor = 0; ; cursor += 200) {
+  const page = aside.sessions.list({ limit: 200, cursor });
+  roots.push(...page);
+  if (page.length < 200 || cursor > 5000) break;
+}
+const since = Date.now() - __RUN_DAYS__ * 86400000;
+const runs = new Map();
+for (const r of aside.routines.list({ limit: 200 })) {
+  if (!r.parentSessionId) continue;
+  let kids = [];
+  try { kids = aside.sessions.childSessions(r.parentSessionId); } catch {}
+  for (const k of kids) {
+    if (k.routineId !== r.id || new Date(k.updatedAt).getTime() < since) continue;
+    runs.set(k.id, { id: k.id, projectId: k.projectId ?? null, title: k.title || r.name, trigger: { ...(k.trigger || {}), type: 'routine', source: 'routine' },
+      status: k.status, suspension: k.suspension ?? null, readAt: k.readAt, createdAt: new Date(k.createdAt).toISOString(), updatedAt: new Date(k.updatedAt).toISOString() });
+  }
+}
+console.log(JSON.stringify({
+  suspended: roots.filter((s) => has(s.suspension)).map((s) => ({ id: s.id, suspension: s.suspension })),
+  runs: [...runs.values()],
+}));`
 
 const REPL_DETAIL = `
 const id = '__ID__', limit = __LIMIT__;
@@ -40,11 +63,12 @@ let raw = [], page;
 do {
   page = await aside.sessions.messages(id, { limit: 200, order: 'desc', offset: raw.length });
   raw = raw.concat(page);
-} while (page.length === 200 && raw.length < limit * 4);
+  // limit counts what the thread shows as text (user and assistant messages), not tool steps
+} while (page.length === 200 && raw.filter((m) => m.role === 'user' || m.role === 'steering' || m.role === 'assistant').length < limit * 2 + 2);
 const unread = page.length === 200 && (await aside.sessions.messages(id, { limit: 1, order: 'desc', offset: raw.length })).length > 0;
 raw.reverse();
 const failed = new Set(raw.filter((m) => m.role === 'toolResult' && m.isError).map((m) => m.toolCallId));
-const text = (c) => String(typeof c === 'string' ? c : c.filter((p) => p.type === 'text').map((p) => p.text).join('\\n')).slice(0, 4000);
+const text = (c) => String(typeof c === 'string' ? c : c.filter((p) => p.type === 'text').map((p) => p.text).join('\\n')).slice(0, 40000);
 const out = [];
 for (const m of raw) {
   if (m.role === 'user' || m.role === 'steering') {
@@ -58,11 +82,41 @@ for (const m of raw) {
     for (const p of m.content) {
       if (p.type !== 'toolCall') continue;
       const title = String(p.arguments?.title || p.name).slice(0, 200);
-      out.push({ role: 'tool', text: title, tool: { name: p.name, title, isError: failed.has(p.id) }, ts: m.timestamp });
+      out.push({ role: 'tool', text: title, tool: { id: p.id, name: p.name, title, isError: failed.has(p.id) }, ts: m.timestamp });
     }
   }
 }
-console.log(JSON.stringify({ suspension: aside.sessions.get(id).suspension ?? null, messages: out.slice(-limit), more: unread || out.length > limit }));`
+// keep the last \`limit\` text messages plus the tool steps between them
+let start = out.length, n = 0;
+while (start > 0 && n < limit) { start--; if (out[start].role !== 'tool') n++; }
+while (start > 0 && out[start - 1].role === 'tool') start--;
+// subagents this session started: who they are, how far they got, and the model their last reply came from
+const hasV = (v) => Boolean(v) && (typeof v !== 'object' || Object.keys(v).length > 0);
+const agents = [];
+let kids = [];
+try { kids = aside.sessions.childSessions(id).filter((k) => k.trigger?.type === 'subagent'); } catch {}
+kids.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+for (const k of kids.slice(-30)) {
+  let model = null, summary = null;
+  try {
+    const tail = await aside.sessions.messages(k.id, { limit: 30, order: 'desc' });
+    const a = tail.find((m) => m.role === 'assistant' && m.model);
+    if (a) model = (a.provider ? a.provider + '/' : '') + a.model;
+    // the agent's latest words, shown under its title like in Aside
+    for (const m of tail) {
+      if (m.role !== 'assistant') continue;
+      // plain words, like Aside's strip-markdown (this is a template literal: every regex backslash is doubled)
+      const t = text(m.content).replace(/<\\/?citation\\b[^>]*>/g, '').replace(/\\[([^\\]]*)\\]\\([^)]*\\)/g, '$1').replace(/:?-{3,}:?/g, ' ').replace(/[*#>|\x60]+/g, ' ').replace(/\\s+/g, ' ').trim();
+      if (t) { summary = t.slice(0, 300); break; }
+    }
+  } catch {}
+  agents.push({
+    id: k.id, title: String(k.title || k.trigger.label || 'Subagent').replace(/^Subagent: /, '').slice(0, 200),
+    profile: k.trigger.profile || null, toolCallId: k.trigger.toolCallId || null, status: k.status, suspended: hasV(k.suspension), model, summary,
+    createdAt: new Date(k.createdAt).toISOString(), updatedAt: new Date(k.updatedAt).toISOString(),
+  });
+}
+console.log(JSON.stringify({ suspension: aside.sessions.get(id).suspension ?? null, messages: out.slice(start), more: unread || start > 0, agents }));`
 
 // is the session a routine run? Throws "Session not found" for an id the account does not have
 const REPL_IS_ROUTINE = `console.log(JSON.stringify(aside.sessions.get('__ID__').trigger?.type === 'routine'));`
@@ -244,11 +298,26 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
   }
 
   async function accountSessions(account) {
-    const [list, suspended] = await Promise.all([
+    const runDays = Number.isInteger(config.routineRunDays) ? config.routineRunDays : 14
+    const [list, extra] = await Promise.all([
       cliJson(['session', 'list', '--account', sel(account), '--json']),
-      repl(REPL_SUSPENDED, account),
+      repl(REPL_SUSPENDED.replace('__RUN_DAYS__', String(runDays)), account),
     ])
-    return mapSessionList(list, suspended).map((s) => ({ ...s, account }))
+    return mapSessionList(list, extra).map((s) => ({ ...s, account }))
+  }
+
+  // pinned sessions, "<account>:<id>", kept on the Mac so every paired phone sees the same pins
+  const PINS_FILE = path.join(dir, 'pins.json')
+  let pins
+  try {
+    pins = new Set(JSON.parse(fs.readFileSync(PINS_FILE, 'utf8')))
+  } catch {
+    pins = new Set()
+  }
+  function savePins() {
+    const tmp = PINS_FILE + '.new'
+    fs.writeFileSync(tmp, JSON.stringify([...pins]), { mode: 0o600 })
+    fs.renameSync(tmp, PINS_FILE)
   }
 
   // non-archived sessions of every account as contract Sessions, newest first, cached for 2 s
@@ -258,7 +327,9 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
         at: Date.now(),
         promise: getAccounts()
           .then((accounts) => Promise.all(accounts.filter((a) => a.connected).map((a) => accountSessions(a.id))))
-          .then((lists) => lists.flat().sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)))
+          .then((lists) => lists.flat()
+            .map((s) => ({ ...s, pinned: pins.has(s.account + ':' + s.id) }))
+            .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)))
           .catch((e) => {
             accountsCache.at = 0 // a profile may have been closed: look again who is connected
             throw e
@@ -331,6 +402,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
       queued: queuedTexts(inspect.session.queuedMessages),
       messages: extra.messages,
       more: extra.more,
+      agents: (extra.agents || []).map(mapAgent),
     }
   }
 
@@ -397,7 +469,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
       const push = await import('./push.js')
       await push.sendPush({
         title: `${label}: ${session.title}`,
-        body: (inspect.answer || inspect.error || '').slice(0, 120),
+        body: String(inspect.answer || inspect.error || '').replace(/<\/?citation\b[^>]*>/g, '').slice(0, 120),
         sessionId: session.id,
         kind,
       })
@@ -563,6 +635,14 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
       }
       return sendJson(res, 200, { ok: true })
     }
+    // Settings switch: is this device getting pushes, and turning them off.
+    if (route === 'POST /api/push/status' || route === 'POST /api/push/unsubscribe') {
+      const { endpoint } = await readJson(req)
+      if (typeof endpoint !== 'string' || !endpoint) throw fail(400, 'endpoint is required')
+      const push = await import('./push.js')
+      if (route === 'POST /api/push/status') return sendJson(res, 200, { subscribed: push.isSubscribed(endpoint) })
+      return sendJson(res, 200, { ok: true, removed: push.unsubscribe(endpoint) })
+    }
     if (route === 'POST /api/push/test') {
       const push = await import('./push.js')
       const results = await push.sendPush({ title: 'Aside Pocket', body: 'Test notification', sessionId: '', kind: 'done' })
@@ -573,6 +653,8 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
       const mime = req.headers['content-type'] || ''
       if (!mime.startsWith('audio/')) throw fail(415, 'Content-Type must be audio/*')
       const audio = await readBody(req, 10 * 1024 * 1024)
+      // iOS sometimes hands over an empty or header-only recording (mic busy, permission sheet, very short press)
+      if (audio.length < 1000) throw fail(400, 'no audio was recorded on the phone (' + audio.length + ' bytes)')
       const voice = await import('./voice.js')
       return sendJson(res, 200, { text: await voice.transcribe(audio, mime) })
     }
@@ -628,6 +710,15 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
         return sendJson(res, 200, { ok: true })
       }
 
+      if (req.method === 'POST' && (action === 'pin' || action === 'unpin')) {
+        if (action === 'pin') pins.add(account + ':' + id)
+        else pins.delete(account + ':' + id)
+        savePins()
+        cache.at = 0
+        kick()
+        return sendJson(res, 200, { ok: true, pinned: action === 'pin' })
+      }
+
       if (req.method === 'POST' && action === 'read') {
         await repl(REPL_MARK_READ.replace('__ID__', id), account)
         kick()
@@ -665,7 +756,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
     server.close()
   }
 
-  return { server, config, startPoller: poll, close }
+  return { server, config, run, startPoller: poll, close }
 }
 
 // KEY=VALUE lines of <data dir>/env -> process.env (keeps secrets out of the LaunchAgent plist)
@@ -688,6 +779,7 @@ if (import.meta.main) {
   app.server.listen(app.config.port, '127.0.0.1', () => {
     console.log(`Aside Pocket bridge on http://127.0.0.1:${app.config.port}`)
     app.startPoller()
+    ensureSavedSessions(app.run).then((r) => console.log('CLI save-sessions: ' + r))
   })
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {

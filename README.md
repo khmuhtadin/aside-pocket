@@ -60,14 +60,15 @@ Pair inside the Home Screen app, not in the Safari tab. iOS gives the two separa
 
 ## What you can do
 
-- See all sessions in an inbox: waiting, running, finished, unread. Search them, or group them by project.
-- Open a session and read its thread: prompts, answers, tool calls, images the agent saved.
+- See all sessions in an inbox: waiting, running, finished, unread. Search them, or group them by project. Routine runs show up there too.
+- Pin a session to the top of the inbox, or archive it, with a left swipe on its row.
+- Open a session and read its full thread: prompts, answers, tool calls, images the agent saved, and the subagents it started, drawn like Aside draws them (model, time, latest words).
 - Start a task, with a model and an effort level. Dictate the prompt by voice (optional, see Configuration).
 - Reply to a finished session, steer a running one, queue a follow-up, stop it, archive it.
 - Switch between Aside profiles. Each has its own sessions, projects, routines, models and memory.
 - Change the model of a session.
 - See your routines and open each one's last run.
-- Get a push notification when a session finishes, fails or waits for you.
+- Get a push notification when a session finishes, fails or waits for you. Turn it off for one phone with the Push notifications switch in Settings.
 - Search Aside's memory and read the files. Read-only.
 - View a screenshot of the tab a session's agent is using. Nothing is clicked, and your own tabs are never shown.
 

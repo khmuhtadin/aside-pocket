@@ -19,14 +19,17 @@ The base URL is `https://your-mac.your-tailnet.ts.net:8443` (your Mac's Tailscal
   "title": "Compare two train routes",
   "status": "running | waiting | done | failed | stopped",
   "unread": false,
-  "source": "cli | sidepanel | new-tab | tasks-page | mini-popup | branch | null",
+  "source": "cli | sidepanel | new-tab | tasks-page | mini-popup | branch | routine | null",
   "projectId": null,
+  "pinned": false,
   "createdAt": "2026-11-12T10:00:00.000Z",
   "updatedAt": "2026-11-12T10:00:02.000Z"
 }
 ```
 
 Aside status mapping: `running` -> running, `suspended` or any session with a non-empty `suspension` -> waiting, `idle` -> done, `errored` and `aborted` -> failed (`aborted` means the CLI process that ran the turn died; `error` is "Request aborted"), `interrupted` -> stopped. `unread` is `readAt < updatedAt` while the status is not running.
+
+Routine runs from the last 14 days (`routineRunDays` in `config.json`) are listed too, with `source: "routine"`. They are child sessions, so they are in neither of Aside's own session lists.
 
 ## Endpoints
 
@@ -40,6 +43,7 @@ Aside status mapping: `running` -> running, `suspended` or any session with a no
 | `POST /api/sessions` | `{prompt, effort?, account?, model?}` | `{id}`. `effort` is one of off, minimal, low, medium, high, xhigh, max (default medium). `account` defaults to `u0`. Always Guard permission |
 | `POST /api/sessions/:id/resume` `/steer` `/queue` | `{prompt}` | `{ok:true}`. `403` on a routine run session when routine retry is off |
 | `POST /api/sessions/:id/stop` `/archive` `/read` | | `{ok:true}` |
+| `POST /api/sessions/:id/pin` `/unpin` | | `{ok:true, pinned}`. Pins live in `<data dir>/pins.json` (0600), shared by every paired phone |
 | `POST /api/sessions/:id/model` | `{model}` | `{ok:true}` |
 | `GET /api/sessions/:id/screenshot` | | `image/jpeg` bytes. `404 {error:"no tab"}` |
 | `GET /api/stream` | | SSE, see below |
@@ -51,8 +55,10 @@ Aside status mapping: `running` -> running, `suspended` or any session with a no
 | `GET /api/file?path=<absolute path>` | | image bytes |
 | `GET /api/push/key` | | `{publicKey}` (VAPID, base64url) |
 | `POST /api/push/subscribe` | `{subscription}` (PushSubscription JSON) | `{ok:true}`. `400` for a non-https or invalid endpoint and for missing keys |
+| `POST /api/push/status` | `{endpoint}` | `{subscribed}`: whether the bridge pushes to this device |
+| `POST /api/push/unsubscribe` | `{endpoint}` | `{ok:true, removed}`. The bridge stops pushing to this device. `400` without an endpoint |
 | `POST /api/push/test` | | `{results:[{status}]}` |
-| `POST /api/voice` | raw audio bytes, `Content-Type: audio/*` | `{text}`. `503` when `GROQ_API_KEY` is not set |
+| `POST /api/voice` | raw audio bytes, `Content-Type: audio/*` | `{text}`. `503` when `GROQ_API_KEY` is not set. `400 no audio was recorded on the phone` for a body under 1000 bytes; a Groq failure carries Groq's own reason |
 
 Other errors: `400 bad url` (the URL cannot be parsed or decoded), `413` for a body over 1 MB (10 MB for voice), `400 invalid JSON body`, `400 bad session id`, `400 bad filter`, `400 bad limit`, `400 bad account`, `400 bad model`, `400 prompt is required`, `400 bad effort`, `415` for voice without `audio/*`, `502` with Aside's own message when the CLI call fails.
 
@@ -86,9 +92,10 @@ Aside can hold several signed-in accounts (`u0`, `u1`, ...). Each has its own se
 { "role": "user | assistant | tool", "text": "...", "tool": { "name": "bash", "title": "List the files", "isError": false }, "ts": 1794541654759 }
 ```
 
-- `tool` is only present when `role` is `tool`. Thinking, system messages and images are dropped. Text is cut at 4000 characters per message. Oldest first, in Aside's own order (`ts` is not strictly increasing).
-- `limit` is how many of the latest messages to return. Default 60. Values over 600 are treated as 600. Anything that is not a whole number >= 1 is `400 bad limit`. `more` is true when older messages exist. "Load earlier" in the app asks again with a bigger limit.
+- `tool` is only present when `role` is `tool`. Thinking, system messages and images are dropped. Text is cut at 40000 characters per message. Oldest first, in Aside's own order (`ts` is not strictly increasing).
+- `limit` is how many of the latest text messages (user and assistant) to return; the tool steps between them come along. Default 60. Values over 600 are treated as 600. Anything that is not a whole number >= 1 is `400 bad limit`. `more` is true when older messages exist. "Load earlier" in the app asks again with a bigger limit.
 - Rough cost on a session with about 1000 raw messages: under a second for any limit, 15 KB at limit 60 and about 120 KB at limit 600.
+- `agents` lists the subagents the session started, oldest first (last 30): `{id, title, profile, toolCallId, status, suspended, model, summary, createdAt, updatedAt}`. `model` is `provider/modelId` of the agent's latest reply (`null` before its first reply), `summary` its latest words as plain text. The app draws them like Aside does, inline at the tool call that started them.
 - `question` is `{suspension, toolQuestion}` when the session waits for the owner, else null. `queued` holds the prompts queued behind the current turn.
 - The bridge stays attached to a new or resumed turn for 5 s only. After that the session keeps running in Aside, so restarting the bridge does not abort running sessions.
 - `POST .../resume` on a session that is still running returns `502` with Aside's message ("Agent is already processing..."). Use `steer` or `queue` then.

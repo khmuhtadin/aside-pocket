@@ -13,7 +13,7 @@ fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({
   asideCli: '/nonexistent/aside', node: process.execPath, tailscale: '/nonexistent/tailscale',
   allowedLogins: ['owner@example.com'], contact: 'mailto:owner@example.com',
 }));
-const { publicKey, subscribe, vapidJwt, encrypt, sendPush } = await import('../push.js');
+const { publicKey, subscribe, unsubscribe, isSubscribed, vapidJwt, encrypt, sendPush } = await import('../push.js');
 
 test.after(() => fs.rmSync(dir, { recursive: true }));
 
@@ -148,4 +148,17 @@ test('ntfyTopic in config.json adds one ntfy.sh post', async (t) => {
   assert.equal(ntfy.init.body, 'there');
   new Headers(ntfy.init.headers); // throws if the title is not a legal header value
   fs.rmSync(path.join(dir, 'config.json'));
+});
+
+test('unsubscribe forgets one endpoint and keeps the file private', () => {
+  const file = path.join(dir, 'subscriptions.json');
+  const keys = { p256dh: RFC.uaPublic, auth: RFC.auth };
+  subscribe({ endpoint: 'https://push.example.net/off', keys });
+  assert.equal(isSubscribed('https://push.example.net/off'), true);
+  const before = JSON.parse(fs.readFileSync(file, 'utf8')).length;
+  assert.equal(unsubscribe('https://push.example.net/off'), true);
+  assert.equal(isSubscribed('https://push.example.net/off'), false);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).length, before - 1);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(unsubscribe('https://push.example.net/off'), false);
 });

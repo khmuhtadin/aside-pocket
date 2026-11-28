@@ -21,6 +21,8 @@ const ICONS = {
   archive: 'M4 5h16v4H4zM6 9v9a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V9M10 13h4',
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4',
   close: 'M6 6l12 12M18 6L6 18',
+  pin: 'M9 4h6l-1 6 3 3H7l3-3-1-6zM12 16v5',
+  agents: 'M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 19a5 5 0 0 1 10 0M11 19a5 5 0 0 1 10 0',
   screen: 'M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM9 20h6M12 16v4',
 };
 
@@ -39,7 +41,7 @@ const shortModel = (m) => String(m || '').split('/').pop();
 // The name the bridge lists for a model id; a model it does not list (a custom one) shows its modelId.
 const modelName = (id, models) => (models.models.find((m) => m.id === id) || { name: shortModel(id) }).name;
 const PERMISSIONS = { guard: 'Guard', 'full-access': 'Full access' };
-const SOURCES = { cli: 'Pocket', sidepanel: 'Side panel', 'new-tab': 'New tab', 'tasks-page': 'Tasks page', 'mini-popup': 'Popup', branch: 'Branch' };
+const SOURCES = { cli: 'Pocket', sidepanel: 'Side panel', 'new-tab': 'New tab', 'tasks-page': 'Tasks page', 'mini-popup': 'Popup', branch: 'Branch', routine: 'Routine' };
 
 function ago(iso) {
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -133,6 +135,7 @@ const INLINE = new RegExp([
   /~~(?!\s)(.+?)~~/, // 9 strike
   /(?<![\w*])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![\w*])/, // 10 italic
   /(?<![\w_])_(?![\s_])([^_\n]+?)(?<!\s)_(?![\w_])/, // 11 italic
+  /<citation\b[^>]*>([\s\S]*?)<\/citation>/, // 12 Aside citation: keep the words, add a small source mark
 ].map((r) => r.source).join('|'), 'g');
 
 function inline(text) {
@@ -146,6 +149,7 @@ function inline(text) {
     else if (m[7] != null) out.push(html`<strong><em>${inline(m[7])}</em></strong>`);
     else if (m[8] != null) out.push(html`<strong>${inline(m[8])}</strong>`);
     else if (m[9] != null) out.push(html`<s>${inline(m[9])}</s>`);
+    else if (m[12] != null) out.push(html`<span class="cite">${inline(m[12])}<sup class="cite-mark" title="Source cited in Aside">src</sup></span>`);
     else out.push(html`<em>${inline(m[10] || m[11])}</em>`);
     last = m.index + m[0].length;
   }
@@ -157,6 +161,17 @@ function inline(text) {
 function list(items) {
   const lis = items.map((it) => html`<li>${inline(it.text)}${it.kids && it.kids.length ? list(it.kids) : null}</li>`);
   return items[0].start == null ? html`<ul>${lis}</ul>` : html`<ol start=${items[0].start}>${lis}</ol>`;
+}
+
+// A citation that spans a line break or a list item would leave its tags behind once the text is split into blocks.
+// Keep whole <citation>…</citation> pairs that sit inside one line, drop every other citation tag.
+function closeCitations(part) {
+  return part.split('\n').map((ln) => {
+    const pairs = [];
+    ln = ln.replace(/<citation\b[^>]*>([^\n]*?)<\/citation>/g, (m) => { pairs.push(m); return `\u0000${pairs.length - 1}\u0000`; });
+    ln = ln.replace(/<\/?citation\b[^>]*>/g, '');
+    return ln.replace(/\u0000(\d+)\u0000/g, (_, n) => pairs[n]);
+  }).join('\n');
 }
 
 function Markdown({ text }) {
@@ -183,6 +198,7 @@ function Markdown({ text }) {
     items = [];
   };
   String(text || '').split('```').forEach((part, i) => {
+    if (!(i % 2)) part = closeCitations(part);
     if (i % 2) {
       flush();
       blocks.push(html`<pre>${part.replace(/^[^\n]*\n/, '').trimEnd()}</pre>`);
@@ -312,63 +328,94 @@ function Grow({ value, onInput, onSubmit, placeholder, tall, label }) {
     onKeyDown=${(e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && onSubmit()}></textarea>`;
 }
 
-// Hold to talk. Sends the recording to /api/voice and hands back the text.
+// Tap to talk, tap again to send. Records with the phone's own microphone (getUserMedia runs in the
+// PWA on the phone), sends the audio to /api/voice on the Mac, and hands back the text.
+// Hold-to-talk was dropped: on iOS the long-press callout, the permission sheet and the button re-render
+// cancel the touch, so the recording ended after a few milliseconds and nothing usable reached Groq.
+function pickAudioType() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+  return ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/aac'].find((t) => MediaRecorder.isTypeSupported(t)) || '';
+}
+
 function Mic({ onText }) {
   const [state, setState] = useState('idle'); // idle | rec | busy
+  const [secs, setSecs] = useState(0);
   const cur = useRef({});
 
-  const down = async (e) => {
-    e.preventDefault();
-    if (state !== 'idle') return;
-    if (!navigator.mediaDevices || !window.MediaRecorder) return toast('Voice recording is not supported here');
-    const s = (cur.current = { held: true });
-    setState('rec');
+  useEffect(() => () => { // leaving the screen stops the mic
+    const s = cur.current;
+    if (s.rec && s.rec.state === 'recording') { s.cancel = true; s.rec.stop(); }
+    if (s.stream) s.stream.getTracks().forEach((t) => t.stop());
+    clearInterval(s.timer);
+  }, []);
+
+  const startRec = async () => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      return toast('Voice recording is not supported here (needs the HTTPS address of the app)');
+    }
+    const s = (cur.current = {});
     try {
-      s.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      setState('idle');
-      return toast('Microphone permission denied');
+      s.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    } catch (err) {
+      return toast(err && err.name === 'NotAllowedError'
+        ? 'Microphone blocked: allow it for this app in iOS Settings, then try again'
+        : 'Could not open the microphone: ' + ((err && err.message) || 'unknown error'));
     }
-    const release = () => s.stream.getTracks().forEach((t) => t.stop());
-    if (!s.held) {
-      // Finger lifted while iOS was asking for permission.
-      release();
-      setState('idle');
-      return toast('Hold the mic button to talk');
-    }
-    const type = MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : 'audio/webm';
+    const type = pickAudioType();
     const chunks = [];
-    const started = Date.now();
-    s.rec = new MediaRecorder(s.stream, { mimeType: type });
-    s.rec.ondataavailable = (ev) => ev.data.size && chunks.push(ev.data);
+    try {
+      s.rec = type ? new MediaRecorder(s.stream, { mimeType: type }) : new MediaRecorder(s.stream);
+    } catch (err) {
+      s.stream.getTracks().forEach((t) => t.stop());
+      return toast('Could not start recording: ' + err.message);
+    }
+    s.started = Date.now();
+    s.rec.ondataavailable = (ev) => ev.data && ev.data.size && chunks.push(ev.data);
     s.rec.onstop = async () => {
-      release();
-      if (Date.now() - started < 400) {
+      clearInterval(s.timer);
+      s.stream.getTracks().forEach((t) => t.stop());
+      if (s.cancel) return setState('idle');
+      const mime = (s.rec.mimeType || type || 'audio/mp4').split(';')[0];
+      const blob = new Blob(chunks, { type: mime });
+      if (Date.now() - s.started < 600 || blob.size < 1000) {
         setState('idle');
-        return toast('Hold the mic button to talk');
+        return toast('Nothing was recorded. Tap the mic, speak, then tap again to send');
       }
       setState('busy');
       try {
-        const { text } = await api('/api/voice', { method: 'POST', body: new Blob(chunks, { type }), type });
-        if (text) onText(text);
+        const { text } = await api('/api/voice', { method: 'POST', body: blob, type: mime });
+        if (text && text.trim()) onText(text.trim());
+        else toast('No speech heard in the recording');
       } catch (err) {
-        toast(err.status === 503 ? 'Voice needs GROQ_API_KEY on the Mac' : 'Voice failed: ' + err.message);
+        toast(err.status === 503 ? 'Voice needs GROQ_API_KEY in ~/.aside-pocket/env on the Mac' : 'Voice failed: ' + err.message);
       }
       setState('idle');
     };
-    s.rec.start();
+    s.rec.start(1000); // timeslice: iOS otherwise sometimes delivers no data at all on stop
+    setSecs(0);
+    s.timer = setInterval(() => setSecs(Math.floor((Date.now() - s.started) / 1000)), 500);
+    setState('rec');
+    if (navigator.vibrate) navigator.vibrate(15);
   };
-  const up = () => {
+
+  const stopRec = () => {
     const s = cur.current;
-    s.held = false;
-    if (s.rec && s.rec.state === 'recording') s.rec.stop();
+    if (s.rec && s.rec.state === 'recording') {
+      if (s.rec.requestData) s.rec.requestData();
+      s.rec.stop();
+    }
+  };
+
+  const tap = (e) => {
+    e.preventDefault();
+    if (state === 'idle') startRec();
+    else if (state === 'rec') stopRec();
   };
 
   return html`
-    <button type="button" class=${'btn mic ' + state} aria-label="Hold to talk" disabled=${state === 'busy'}
-      onPointerDown=${down} onPointerUp=${up} onPointerCancel=${up} onPointerLeave=${up}
-      onContextMenu=${(e) => e.preventDefault()}>
-      <${Icon} name="mic" />${state === 'rec' ? 'Listening…' : state === 'busy' ? 'Transcribing…' : ''}
+    <button type="button" class=${'btn mic ' + state} aria-label=${state === 'rec' ? 'Stop and send voice' : 'Start voice input'}
+      aria-pressed=${state === 'rec'} disabled=${state === 'busy'} onClick=${tap} onContextMenu=${(e) => e.preventDefault()}>
+      <${Icon} name=${state === 'rec' ? 'stop' : 'mic'} />${state === 'rec' ? `${secs}s · tap to send` : state === 'busy' ? 'Transcribing…' : ''}
     </button>`;
 }
 
@@ -678,7 +725,9 @@ function Pairing({ onPaired }) {
 
 // ---------- inbox ----------
 
-function Row({ s, onArchive }) {
+const OPEN = 176; // two swipe buttons, 88 px each: Pin and Archive
+
+function Row({ s, onArchive, onPin }) {
   const el = useRef();
   const g = useRef(null);
   const moved = useRef(false);
@@ -692,7 +741,7 @@ function Row({ s, onArchive }) {
   };
   const start = (e) => {
     moved.current = false;
-    g.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, base: open ? -88 : 0, dx: 0, horizontal: null };
+    g.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, base: open ? -OPEN : 0, dx: 0, horizontal: null };
   };
   const move = (e) => {
     const t = g.current;
@@ -713,9 +762,9 @@ function Row({ s, onArchive }) {
     g.current = null;
     if (!t || !t.horizontal || !el.current) return;
     if (t.dx < -el.current.offsetWidth * 0.55) return onArchive(s); // full swipe archives
-    const stay = t.dx < -44;
+    const stay = t.dx < -60;
     setOpen(stay);
-    slide(stay ? -88 : 0, true);
+    slide(stay ? -OPEN : 0, true);
   };
   const click = (e) => {
     if (!moved.current && !open) return;
@@ -733,11 +782,15 @@ function Row({ s, onArchive }) {
       <button class="swipe-action" tabindex=${open ? 0 : -1} onClick=${() => onArchive(s)}>
         <${Icon} name="archive" />Archive
       </button>
+      <button class="swipe-pin" tabindex=${open ? 0 : -1}
+        onClick=${() => { setOpen(false); slide(0, true); onPin(s, !s.pinned); }}>
+        <${Icon} name="pin" />${s.pinned ? 'Unpin' : 'Pin'}
+      </button>
       <a class="row-main" ref=${el} href=${'#/s/' + s.id} onClick=${click}
         onTouchStart=${start} onTouchMove=${move} onTouchEnd=${end} onTouchCancel=${end}>
         <i class=${'mark ' + mark} aria-label=${s.unread ? 'Unread' : null}></i>
         <span class="row-text">
-          <span class=${'row-title' + (s.unread || live ? ' strong' : '')}>${s.title || 'Untitled'}</span>
+          <span class=${'row-title' + (s.unread || live ? ' strong' : '')}>${s.pinned && html`<span class="pin-mark" aria-label="Pinned"><${Icon} name="pin" size=${14} /></span>`}${s.title || 'Untitled'}</span>
           <span class="row-meta">
 ${s.status !== 'done' && html`<span class=${s.status}>${STATUS[s.status]}</span> · `}${SOURCES[s.source] || 'Aside'}
           </span>
@@ -747,12 +800,12 @@ ${s.status !== 'done' && html`<span class=${s.status}>${STATUS[s.status]}</span>
     </li>`;
 }
 
-function Group({ title, list, onArchive, children }) {
+function Group({ title, list, onArchive, onPin, children }) {
   if (!list.length) return null;
   return html`
     <section class="group">
       ${title && html`<h2>${title}</h2>`}
-      <ul class="list">${list.map((s) => html`<${Row} key=${s.id} s=${s} onArchive=${onArchive} />`)}</ul>
+      <ul class="list">${list.map((s) => html`<${Row} key=${s.id} s=${s} onArchive=${onArchive} onPin=${onPin} />`)}</ul>
       ${children}
     </section>`;
 }
@@ -786,7 +839,7 @@ function ProjectRow({ g }) {
     </li>`;
 }
 
-function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setSearch, onArchive, onRefresh }) {
+function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setSearch, onArchive, onPin, onRefresh }) {
   const [shown, setShown] = useState(50);
   const row = useRef();
   const field = useRef();
@@ -808,7 +861,8 @@ function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setS
   const unread = sessions.filter((s) => s.unread);
   const waiting = sessions.filter((s) => s.status === 'waiting');
   const running = sessions.filter((s) => s.status === 'running');
-  const rest = sessions.filter((s) => s.status !== 'waiting' && s.status !== 'running');
+  const pinned = sessions.filter((s) => s.pinned);
+  const rest = sessions.filter((s) => s.status !== 'waiting' && s.status !== 'running' && !s.pinned);
   const done = filter === 'unread' ? unread.filter((s) => rest.includes(s)) : rest;
   const pill = (key, label, n) => html`
     <button class=${filter === key ? 'on' : ''} aria-pressed=${filter === key} onClick=${() => setFilter(key)}>
@@ -830,7 +884,7 @@ function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setS
       </div>
       <div class="stale-target">
         ${found ? html`
-          <${Group} list=${found.slice(0, shown)} onArchive=${onArchive}>
+          <${Group} list=${found.slice(0, shown)} onArchive=${onArchive} onPin=${onPin}>
             ${found.length > shown && html`
               <button class="btn wide ghost" onClick=${() => setShown(shown + 50)}>Show more (${found.length - shown})</button>`}
           <//>
@@ -841,9 +895,10 @@ function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setS
               ${projectGroups(sessions, projects).filter((g) => g.list.length).map((g) => html`<${ProjectRow} key=${g.id} g=${g} />`)}
             </ul>
           </section>` : html`
-          <${Group} title="Waiting for you" list=${waiting} onArchive=${onArchive} />
-          <${Group} title="Running" list=${running} onArchive=${onArchive} />
-          <${Group} title=${waiting.length || running.length ? 'Earlier' : ''} list=${done.slice(0, shown)} onArchive=${onArchive}>
+          <${Group} title="Pinned" list=${filter === 'unread' ? pinned.filter((s) => s.unread) : pinned} onArchive=${onArchive} onPin=${onPin} />
+          <${Group} title="Waiting for you" list=${waiting} onArchive=${onArchive} onPin=${onPin} />
+          <${Group} title="Running" list=${running} onArchive=${onArchive} onPin=${onPin} />
+          <${Group} title=${waiting.length || running.length || pinned.length ? 'Earlier' : ''} list=${done.slice(0, shown)} onArchive=${onArchive} onPin=${onPin}>
             ${done.length > shown && html`
               <button class="btn wide ghost" onClick=${() => setShown(shown + 50)}>Show more (${done.length - shown})</button>`}
           <//>`}
@@ -855,14 +910,14 @@ function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setS
     <//>`;
 }
 
-function Project({ id, st, sessions, projects, loaded, onArchive, onRefresh }) {
+function Project({ id, st, sessions, projects, loaded, onArchive, onPin, onRefresh }) {
   const [shown, setShown] = useState(50);
   const g = projectGroups(sessions, projects).find((x) => x.id === id) || { name: 'Project', list: [] };
   return html`
     <${Header} title=${g.name} back="#/" st=${st} />
     <${Scroller} onRefresh=${onRefresh}>
       <div class="stale-target">
-        <${Group} list=${g.list.slice(0, shown)} onArchive=${onArchive}>
+        <${Group} list=${g.list.slice(0, shown)} onArchive=${onArchive} onPin=${onPin}>
           ${g.list.length > shown && html`
             <button class="btn wide ghost" onClick=${() => setShown(shown + 50)}>Show more (${g.list.length - shown})</button>`}
         <//>
@@ -908,7 +963,92 @@ function Question({ question, busy, onReply }) {
     </div>`;
 }
 
-function Thread({ id, st, live, back, onArchive, onRead, onAccount }) {
+// ---------- subagents, drawn like Aside draws them ----------
+// Aside's ghost bot, one gradient color per subagent. The color comes from the session id and is not reused
+// within a session while colors are left (same palette and rule as the Aside browser).
+const GHOST = 'M6.91 2.7392C9.80078 0.969243 13.9717 1.35552 17.1473 3.77631C22.8618 7.73425 23.2306 15.5477 21.8416 19.0664C20.1895 23.2492 4.78934 23.4776 2.53793 19.5771C0.541324 16.1178 1.5082 11.7396 4.26645 9.37495C3.69241 6.96567 4.60658 4.0691 6.91 2.7392ZM11.7225 7.58002C10.9173 7.58002 10.2645 8.23284 10.2645 9.03803V11.7763C10.2645 12.5815 10.9173 13.2343 11.7225 13.2343H11.867C12.6722 13.2343 13.325 12.5815 13.325 11.7763V9.03803C13.325 8.23284 12.6722 7.58002 11.867 7.58002H11.7225ZM16.9959 7.67866C16.2455 7.67869 15.6375 8.2876 15.6375 9.03803V11.7831C15.6375 12.5336 16.2455 13.1425 16.9959 13.1425C17.7464 13.1425 18.3543 12.5336 18.3543 11.7831V9.03803C18.3543 8.28758 17.7464 7.67866 16.9959 7.67866Z';
+const BOT_COLORS = { // [from, to] of Aside's dark-theme gradient
+  neutral: ['oklch(87% 0 0)', 'oklch(43.9% 0 0)'],
+  orange: ['oklch(83.7% 0.128 66.29)', 'oklch(64.6% 0.222 41.116)'],
+  yellow: ['oklch(90.5% 0.182 98.111)', 'oklch(68.1% 0.162 75.834)'],
+  green: ['oklch(87.1% 0.15 154.449)', 'oklch(62.7% 0.194 149.214)'],
+  sky: ['oklch(82.8% 0.111 230.318)', 'oklch(58.8% 0.158 241.966)'],
+  indigo: ['oklch(78.5% 0.115 274.713)', 'oklch(51.1% 0.262 276.966)'],
+  violet: ['oklch(81.1% 0.111 293.571)', 'oklch(54.1% 0.281 293.009)'],
+  pink: ['oklch(82.3% 0.12 346.018)', 'oklch(59.2% 0.249 0.584)'],
+  red: ['oklch(80.8% 0.114 19.571)', 'oklch(57.7% 0.245 27.325)'],
+};
+const BOT_NAMES = ['orange', 'yellow', 'green', 'sky', 'indigo', 'violet', 'pink', 'red'];
+const botHash = (id) => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0) % BOT_NAMES.length;
+function botColors(ids) {
+  const used = new Set();
+  const out = new Map();
+  for (const id of ids) {
+    const start = botHash(id);
+    let pick = BOT_NAMES[start];
+    for (let i = 0; i < BOT_NAMES.length; i++) {
+      const c = BOT_NAMES[(start + i) % BOT_NAMES.length];
+      if (!used.has(c)) { pick = c; break; }
+    }
+    used.add(pick);
+    out.set(id, pick);
+  }
+  return out;
+}
+let ghostSeq = 0;
+function Ghost({ color = 'neutral', size = 16, mono = false }) {
+  const id = useRef('ghost' + ++ghostSeq).current;
+  const [from, to] = BOT_COLORS[color] || BOT_COLORS.neutral;
+  return html`
+    <svg class=${'ghost' + (mono ? ' mono' : '')} width=${size} height=${size} viewBox="0 0 24 24" aria-hidden="true">
+      ${!mono && html`<defs><linearGradient id=${id} x2="1" y2="1"><stop stop-color=${from} /><stop offset="1" stop-color=${to} /></linearGradient></defs>`}
+      <path d=${GHOST} fill=${mono ? 'currentColor' : 'url(#' + id + ')'} />
+    </svg>`;
+}
+
+// "openai-codex/gpt-6.1-terra" -> "GPT-6.1 Terra", "anthropic/claude-opus-5" -> "Claude Opus 5"
+function agentModel(m) {
+  if (!m) return '';
+  const parts = m.split('/').pop().split('-').filter(Boolean);
+  const cap = (w) => (/^\d/.test(w) ? w : w[0].toUpperCase() + w.slice(1));
+  if (parts[0] && parts[0].toLowerCase() === 'gpt') return 'GPT-' + [parts[1], ...parts.slice(2).map(cap)].filter(Boolean).join(' ');
+  return parts.map(cap).join(' ');
+}
+const agentAgo = (iso) => { // short, so the title keeps its room on a phone
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (!(s >= 0)) return '';
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+  return Math.floor(s / 86400) + 'd ago';
+};
+
+// "Ran 3 Subagents" with one row per agent: ghost, title, model and time, then its latest words.
+function Subagents({ agents, colors }) {
+  const live = agents.some((a) => a.status === 'running' || a.status === 'waiting');
+  const n = agents.length;
+  return html`
+    <div class="subagents">
+      <div class="subagents-head"><${Ghost} mono size=${16} /><span class=${live ? 'shimmer' : ''}>${live ? 'Running' : 'Ran'} ${n} Subagent${n === 1 ? '' : 's'}</span></div>
+      <ul class="subagent-list">${agents.map((a) => html`
+        <li key=${a.id}>
+          <svg class="subagent-elbow" viewBox="0 0 20 16" aria-hidden="true"><path d="M0 0v8a8 8 0 0 0 8 8h9" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke" /></svg>
+          <a href=${'#/s/' + a.id}>
+            <${Ghost} color=${colors.get(a.id)} size=${16} />
+            <span class="subagent-text">
+              <span class="subagent-line">
+                <span class=${'subagent-title' + (a.status === 'running' ? ' shimmer' : '')}>${a.title}</span>
+                <span class="subagent-meta">${a.model ? agentModel(a.model) + ' · ' : ''}${agentAgo(a.updatedAt)}</span>
+              </span>
+              ${(a.status === 'waiting' || a.status === 'failed' || a.summary) && html`
+                <span class=${'subagent-summary ' + (a.status || '')}>${a.status === 'waiting' ? 'Waiting for you' + (a.summary ? ' · ' : '') : a.status === 'failed' ? 'Failed' + (a.summary ? ' · ' : '') : ''}${a.summary || ''}</span>`}
+            </span>
+          </a>
+        </li>`)}</ul>
+    </div>`;
+}
+
+function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [text, setText] = useState('');
@@ -1006,12 +1146,32 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount }) {
   };
 
   // Collapse runs of tool messages into one "N steps" row.
+  const agents = (data && data.agents) || [];
+  const agentColors = botColors(agents.map((a) => a.id));
+  const byCall = new Map();
+  for (const ag of agents) if (ag.toolCallId) byCall.set(ag.toolCallId, [...(byCall.get(ag.toolCallId) || []), ag]);
+  const placed = new Set();
   const parts = [];
   for (const m of messages) {
     const last = parts[parts.length - 1];
-    if (m.role !== 'tool') parts.push(m);
+    const spawned = m.role === 'tool' && m.tool && byCall.get(m.tool.id);
+    if (spawned) {
+      spawned.forEach((ag) => placed.add(ag.id));
+      if (last && last.agents) last.agents.push(...spawned);
+      else parts.push({ agents: [...spawned], ts: m.ts });
+    } else if (m.role !== 'tool') parts.push(m);
     else if (last && last.steps) last.steps.push(m);
     else parts.push({ steps: [m] });
+  }
+  // agents whose spawn call is older than the loaded messages still show, at the end
+  const unplaced = agents.filter((ag) => !placed.has(ag.id));
+  if (unplaced.length) parts.push({ agents: unplaced, ts: 'rest' });
+  // Timestamps repeat (a reply and its steps, a steer stored twice), so they cannot be keys on their own.
+  const seenKeys = {};
+  for (const p of parts) {
+    const base = (p.agents ? 'agents' : p.steps ? 'steps' : p.role) + ':' + (p.steps ? p.steps[0].ts : p.ts);
+    seenKeys[base] = (seenKeys[base] || 0) + 1;
+    p.key = base + ':' + seenKeys[base];
   }
   const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
   const answer = data && data.answer && (!lastAssistant || lastAssistant.text.trim() !== data.answer.trim()) ? data.answer : '';
@@ -1025,6 +1185,7 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount }) {
         <div class="menu-backdrop" onClick=${() => setMenu(false)}></div>
         <div class="menu">
           <button onClick=${() => { setMenu(false); setScreen(true); }}><${Icon} name="screen" size=${18} />View screen</button>
+          <button onClick=${() => { setMenu(false); onPin(session, !(live && live.pinned)); }}><${Icon} name="pin" size=${18} />${live && live.pinned ? 'Unpin' : 'Pin to top'}</button>
           <button class="danger" onClick=${() => onArchive(session, true)}><${Icon} name="archive" size=${18} />Archive</button>
         </div>`}
     <//>
@@ -1036,9 +1197,10 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount }) {
         ${error && html`<div class="errorbox">${error}</div>`}
         ${data && data.more && limit.current < 600 && html`
           <button class="quiet" disabled=${earlier} onClick=${loadEarlier}>${earlier ? 'Loading…' : 'Load earlier'}</button>`}
-        ${parts.map((m) => m.steps ? html`<${Steps} key=${m.steps[0].ts} items=${m.steps} />`
-          : m.role === 'user' ? html`<div class="bubble" key=${m.ts}>${m.text}</div>`
-          : html`<${Markdown} key=${m.ts} text=${m.text} />`)}
+        ${parts.map((m) => m.agents ? html`<${Subagents} key=${m.key} agents=${m.agents} colors=${agentColors} />`
+          : m.steps ? html`<${Steps} key=${m.key} items=${m.steps} />`
+          : m.role === 'user' ? html`<div class="bubble" key=${m.key}>${m.text}</div>`
+          : html`<${Markdown} key=${m.key} text=${m.text} />`)}
         ${answer && html`<${Markdown} text=${answer} />`}
         ${data && data.error && html`<div class="errorbox">${data.error}</div>`}
         ${data && (data.queued || []).map((q) => html`<div class="bubble queued"><span>Queued</span>${q}</div>`)}
@@ -1350,11 +1512,19 @@ function Settings({ health, onClose }) {
     }
     setBusy(false);
   };
+  // null while checking, then true/false. On = this phone has a push subscription the bridge knows about.
+  const [pushOn, setPushOn] = useState(null);
+  const pushable = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  useEffect(() => {
+    if (!pushable) return setPushOn(false);
+    navigator.serviceWorker.ready
+      .then((reg) => reg.pushManager.getSubscription())
+      .then((sub) => sub ? api('/api/push/status', { method: 'POST', json: { endpoint: sub.endpoint } }).then((r) => r.subscribed) : false)
+      .then((on) => setPushOn(!!on), () => setPushOn(false));
+  }, []);
   const enable = () => run(async () => {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
-      return 'Notifications are not available here. On iPhone, open this from the Home Screen icon.';
-    }
-    if ((await Notification.requestPermission()) !== 'granted') return 'Notification permission was not granted.';
+    if (!pushable) return 'Notifications are not available here. On iPhone, open this from the Home Screen icon.';
+    if ((await Notification.requestPermission()) !== 'granted') return 'Notification permission was not granted. Allow it in iPhone Settings → Notifications → Aside Pocket.';
     const reg = await navigator.serviceWorker.ready;
     const { publicKey } = await api('/api/push/key');
     const sub = await reg.pushManager.subscribe({
@@ -1362,7 +1532,19 @@ function Settings({ health, onClose }) {
       applicationServerKey: urlBase64ToUint8Array(publicKey),
     });
     await api('/api/push/subscribe', { method: 'POST', json: { subscription: sub.toJSON() } });
+    setPushOn(true);
     return 'Notifications are on for this device.';
+  });
+  // The bridge forgets this phone first, so pushes stop even if the browser keeps its subscription.
+  const disable = () => run(async () => {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      await api('/api/push/unsubscribe', { method: 'POST', json: { endpoint: sub.endpoint } });
+      await sub.unsubscribe().catch(() => {});
+    }
+    setPushOn(false);
+    return 'Notifications are off for this device.';
   });
   const test = () => run(async () => {
     const { results } = await api('/api/push/test', { method: 'POST' });
@@ -1390,8 +1572,19 @@ function Settings({ health, onClose }) {
         </ul>
         <h2>Notifications</h2>
         <p class="hint">Get a push when a session finishes, fails or waits for you. On iPhone this only works after Share → Add to Home Screen, opened from that icon.</p>
-        <button class="btn primary wide" disabled=${busy} onClick=${enable}>Enable notifications</button>
-        <button class="btn wide" disabled=${busy} onClick=${test}>Send test</button>
+        <ul class="accounts">
+          <li>
+            <button class="account" role="switch" aria-checked=${pushOn ? 'true' : 'false'} disabled=${busy || pushOn === null}
+              onClick=${pushOn ? disable : enable}>
+              <span class="row-text">
+                <span class="row-title strong">Push notifications</span>
+                <span class="row-meta">${pushOn === null ? 'Checking…' : pushOn ? 'On for this device' : 'Off for this device'}</span>
+              </span>
+              <i class=${'toggle' + (pushOn ? ' on' : '')} aria-hidden="true"></i>
+            </button>
+          </li>
+        </ul>
+        ${pushOn && html`<button class="btn wide" disabled=${busy} onClick=${test}>Send test</button>`}
         <p class="note" role="status">${note}</p>
         <h2>Share sheet shortcut</h2>
         <p class="hint">Send text or links from other apps to Aside with an iOS Shortcut. Setup steps are in the README.</p>
@@ -1593,6 +1786,15 @@ function App() {
   if (!paired) return html`<div class="app"><${Pairing} onPaired=${() => setPaired(true)} /></div>`;
 
   const { route } = nav;
+  const pin = async (s, on) => {
+    try {
+      await api(`/api/sessions/${s.id}/${on ? 'pin' : 'unpin'}`, { method: 'POST' });
+      setSessions((old) => old.map((x) => (x.id === s.id ? { ...x, pinned: on } : x)));
+      toast(on ? 'Pinned' : 'Unpinned');
+    } catch (err) {
+      if (err.status !== 401) toast(err.message);
+    }
+  };
   const archive = async (s, goBack) => {
     try {
       await api(`/api/sessions/${s.id}/archive`, { method: 'POST' });
@@ -1647,7 +1849,7 @@ function App() {
   let view;
   if (threadId) {
     view = html`<${Thread} key=${threadId} id=${threadId} st=${st} live=${sessions.find((s) => s.id === threadId)}
-      back=${nav.back} onArchive=${archive} onRead=${markRead} onAccount=${follow} />`;
+      back=${nav.back} onArchive=${archive} onRead=${markRead} onAccount=${follow} onPin=${pin} />`;
   } else if (route === '#/new') view = html`<${NewTask} key=${account} st=${st} account=${account} draft=${draft} setDraft=${setDraft} />`;
   else if (route === '#/approvals') {
     view = html`<${Approvals} st=${st} sessions=${sessions} who=${(id) => several && who(id)} onRefresh=${refresh} />`;
@@ -1657,10 +1859,10 @@ function App() {
     view = html`<${MemoryFile} key=${route} st=${st} account=${account} path=${decodeURIComponent(route.slice(9))} />`;
   } else if (route.startsWith('#/p/')) {
     view = html`<${Project} key=${route} id=${decodeURIComponent(route.slice(4))} st=${st} sessions=${mine}
-      projects=${mineProjects} loaded=${loaded} onArchive=${archive} onRefresh=${refresh} />`;
+      projects=${mineProjects} loaded=${loaded} onArchive=${archive} onPin=${pin} onRefresh=${refresh} />`;
   } else {
     view = html`<${Inbox} st=${st} sessions=${mine} projects=${mineProjects} loaded=${loaded}
-      filter=${filter} setFilter=${setFilter} search=${search} setSearch=${setSearch} onArchive=${archive} onRefresh=${refresh} />`;
+      filter=${filter} setFilter=${setFilter} search=${search} setSearch=${setSearch} onArchive=${archive} onPin=${pin} onRefresh=${refresh} />`;
   }
 
   return html`
