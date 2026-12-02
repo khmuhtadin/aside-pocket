@@ -48,12 +48,13 @@ const REPL_TITLE = 'Aside CLI REPL'
 export function mapSessionList(listJson, extra) {
   const { suspended = [], runs = [] } = Array.isArray(extra) ? { suspended: extra } : extra || {}
   const byId = new Map(suspended.map((s) => [s.id, s.suspension]))
+  const seen = new Set()
   const roots = listJson.sessions
     .filter((raw) => !(raw.ephemeral && raw.title === REPL_TITLE)) // our own `aside repl` calls show up for a moment
+    .filter((raw) => !seen.has(raw.id) && seen.add(raw.id)) // the same session twice in the list is shown once
     .map((raw) => mapSession(raw, byId.get(raw.id)))
-  const seen = new Set(roots.map((s) => s.id))
   // routine runs are child sessions: in neither session list, but Aside notifies about them
-  const kids = runs.filter((raw) => !seen.has(raw.id)).map((raw) => mapSession(raw, raw.suspension))
+  const kids = runs.filter((raw) => !seen.has(raw.id) && seen.add(raw.id)).map((raw) => mapSession(raw, raw.suspension))
   return [...roots, ...kids].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
 }
 

@@ -53,6 +53,8 @@ Routine runs from the last 14 days (`routineRunDays` in `config.json`) are liste
 | `GET /api/memory?account=u0&q=<text>` | | `{results:[{path, title, excerpt, score}]}` |
 | `GET /api/memory/file?account=u0&path=<path>` | | `{path, text}` |
 | `GET /api/file?path=<absolute path>` | | image bytes |
+| `POST /api/uploads?account=u0&name=<file name>` | raw file bytes (max 25 MB) | `{path, name, size}`. Saved as `~/.aside/u/<n>/pocket-uploads/<YYYYMMDD-HHMMSS>-<name>` (0600, never overwritten); the app adds the path to the prompt. `400` for an empty body |
+| `GET /api/emails?account=u0&q=<gmail query>&uid=<n>` | | `{mailboxes:[{uid, email, name}], uid, results:[{uid, threadId, subject, snippet, from, timestamp, unread}]}`: up to 25 Gmail threads of one Google mailbox of the account (`uid` defaults to the first; `q` defaults to `in:inbox`). The app adds the thread id to the prompt and the agent reads it with `gmail.getThread` |
 | `GET /api/push/key` | | `{publicKey}` (VAPID, base64url) |
 | `POST /api/push/subscribe` | `{subscription}` (PushSubscription JSON) | `{ok:true}`. `400` for a non-https or invalid endpoint and for missing keys |
 | `POST /api/push/status` | `{endpoint}` | `{subscribed}`: whether the bridge pushes to this device |

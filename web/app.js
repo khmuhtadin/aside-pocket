@@ -24,6 +24,12 @@ const ICONS = {
   pin: 'M9 4h6l-1 6 3 3H7l3-3-1-6zM12 16v5',
   agents: 'M8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 19a5 5 0 0 1 10 0M11 19a5 5 0 0 1 10 0',
   screen: 'M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM9 20h6M12 16v4',
+  clip: 'M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.1-8.1a3.3 3.3 0 0 1 4.7 4.7l-8.1 8.1a1.7 1.7 0 0 1-2.4-2.4l7.4-7.4',
+  mail: 'M4 6h16v12H4zM4 7l8 6 8-6',
+  file: 'M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM14 3v5h5',
+  copy: 'M9 9h10v11H9zM5 15V4h10',
+  msg: 'M5 5h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H9l-4 4V6a1 1 0 0 1 1-1z',
+  cal: 'M5 6h14v14H5zM5 10h14M9 3v4M15 3v4',
 };
 
 const Icon = ({ name, size = 22 }) => html`
@@ -103,6 +109,18 @@ function urlBase64ToUint8Array(base64url) {
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 }
 
+// One row per session, the first one wins (the list is newest first). A refresh racing a stream update, or Aside
+// listing a session twice, put the same chat in the inbox twice.
+function uniqueSessions(list) {
+  const seen = new Set();
+  return list.filter((s) => {
+    const key = s.account + ':' + s.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 // One toast at a time. App wires this up.
 let toast = () => {};
 
@@ -174,6 +192,77 @@ function closeCitations(part) {
   }).join('\n');
 }
 
+// Aside's draft-preview cards (```gmail-draft and friends). The agent writes them as a JSON code block; Aside renders
+// a card, so Pocket does the same instead of showing the JSON.
+const DRAFTS = {
+  'gmail-draft': { label: 'Email draft', icon: 'mail' },
+  'imessage-draft': { label: 'iMessage draft', icon: 'msg' },
+  'linkedin-draft': { label: 'LinkedIn message', icon: 'msg' },
+  'slack-draft': { label: 'Slack message', icon: 'msg' },
+  'calendar-event-draft': { label: 'Calendar event', icon: 'cal' },
+  'tweet': { label: 'X post', icon: 'msg' },
+  'x-tweet-draft': { label: 'X post draft', icon: 'msg' },
+  'linkedin-post': { label: 'LinkedIn post', icon: 'msg' },
+  'linkedin-post-draft': { label: 'LinkedIn post draft', icon: 'msg' },
+};
+
+const listOf = (v) => (v == null || v === '' ? [] : Array.isArray(v) ? v : [v]);
+const person = (p) => (typeof p === 'string' ? p : p && (p.name && p.email ? `${p.name} <${p.email}>` : p.name || p.email || ''));
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Copied');
+  } catch {
+    toast('Could not copy');
+  }
+}
+
+function DraftCard({ kind, raw }) {
+  const { label, icon } = DRAFTS[kind];
+  let d;
+  try {
+    d = JSON.parse(raw);
+  } catch {
+    d = null;
+  }
+  // Still being written, or not JSON: a quiet placeholder, never the raw JSON.
+  if (!d || typeof d !== 'object') {
+    return html`<div class="draft"><div class="draft-head"><${Icon} name=${icon} size=${18} /><span>${label}</span></div>
+      <p class="hint">Preparing the draft…</p></div>`;
+  }
+  const profile = d.profile || d;
+  const body = String(d.body ?? d.draft ?? '');
+  const rows = [];
+  if (kind === 'gmail-draft') {
+    rows.push(['To', listOf(d.to).map(person).join(', ')], ['Cc', listOf(d.cc).map(person).join(', ')],
+      ['Bcc', listOf(d.bcc).map(person).join(', ')], ['Subject', d.subject]);
+  } else if (kind === 'calendar-event-draft') {
+    rows.push(['Title', d.title], ['When', d.time], ['Calendar', d.calendarName], ['Where', d.location],
+      ['Guests', listOf(d.attendees).map(person).join(', ')], ['Reminder', d.reminder]);
+  } else if (kind === 'slack-draft') {
+    rows.push(['To', `#${d.channel || 'channel'} · ${d.workspace || 'Slack'}`]);
+  } else if (kind === 'imessage-draft' || kind === 'linkedin-draft') {
+    rows.push(['To', typeof d.to === 'string' ? d.to : listOf(d.to).map(person).join(', ')]);
+  } else {
+    rows.push(['From', [profile.authorName, profile.handle && '@' + String(profile.handle).replace(/^@/, ''), profile.headline].filter(Boolean).join(' · ')]);
+  }
+  const files = listOf(d.attachments || d.attachment || d.attachmentPaths || d.attachmentPath);
+  const context = listOf(d.messages).slice(-2);
+  const text = kind === 'calendar-event-draft' ? [d.description, body].filter(Boolean).join('\n\n') : body;
+  const copy = kind === 'gmail-draft' && d.subject ? `Subject: ${d.subject}\n\n${text}` : text;
+  return html`
+    <div class="draft">
+      <div class="draft-head"><${Icon} name=${icon} size=${18} /><span>${label}</span>
+        ${text && html`<button class="iconbtn" aria-label="Copy draft" onClick=${() => copyText(copy)}><${Icon} name="copy" size=${18} /></button>`}
+      </div>
+      ${rows.filter((r) => r[1]).length > 0 && html`<dl class="draft-rows">${rows.filter((r) => r[1]).map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>`}
+      ${context.map((m) => html`<div class="draft-context"><b>${m.sender === 'me' ? 'You' : m.name || m.sender || 'Them'}</b> ${m.message || m.text || ''}</div>`)}
+      ${text && html`<div class="draft-body">${inline(text)}</div>`}
+      ${files.length > 0 && html`<div class="attach-list">${files.map((p) => html`<span class="attach-chip"><${Icon} name="file" size=${14} /><span>${String(p).split('/').pop()}</span></span>`)}</div>`}
+    </div>`;
+}
+
 function Markdown({ text }) {
   const blocks = [];
   let para = [];
@@ -201,7 +290,11 @@ function Markdown({ text }) {
     if (!(i % 2)) part = closeCitations(part);
     if (i % 2) {
       flush();
-      blocks.push(html`<pre>${part.replace(/^[^\n]*\n/, '').trimEnd()}</pre>`);
+      const lang = (part.match(/^([\w-]*)/) || [])[1].toLowerCase();
+      const body = part.replace(/^[^\n]*\n/, '').trimEnd();
+      if (DRAFTS[lang]) blocks.push(html`<${DraftCard} kind=${lang} raw=${body} />`);
+      else if (lang === 'visual') blocks.push(html`<div class="draft"><div class="draft-head"><${Icon} name="screen" size=${18} /><span>Visual</span></div><p class="hint">Open this session in Aside on the Mac to see the visual.</p></div>`);
+      else blocks.push(html`<pre>${body}</pre>`);
       return;
     }
     for (const line of part.split('\n')) {
@@ -859,8 +952,9 @@ function Inbox({ st, sessions, projects, loaded, filter, setFilter, search, setS
   const words = (search || '').toLowerCase().split(/\s+/).filter(Boolean);
   const found = words.length ? sessions.filter((s) => words.every((w) => (s.title || '').toLowerCase().includes(w))) : null;
   const unread = sessions.filter((s) => s.unread);
-  const waiting = sessions.filter((s) => s.status === 'waiting');
-  const running = sessions.filter((s) => s.status === 'running');
+  // Every session sits in one group only: a pinned one stays under Pinned (its row shows it is running or waiting).
+  const waiting = sessions.filter((s) => s.status === 'waiting' && !s.pinned);
+  const running = sessions.filter((s) => s.status === 'running' && !s.pinned);
   const pinned = sessions.filter((s) => s.pinned);
   const rest = sessions.filter((s) => s.status !== 'waiting' && s.status !== 'running' && !s.pinned);
   const done = filter === 'unread' ? unread.filter((s) => rest.includes(s)) : rest;
@@ -1084,6 +1178,8 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
   const session = (data && data.session) || live || { id, title: '', status: '' };
   const status = session.status;
   const running = status === 'running';
+  const att = useAttach(session.account);
+  const canSend = !att.uploading && Boolean(text.trim() || att.ready);
 
   useEffect(() => {
     api(`/api/sessions/${id}/read`, { method: 'POST' }).then(() => onRead(id), () => {});
@@ -1124,7 +1220,10 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
     stick.current = true;
     try {
       await api(`/api/sessions/${id}/${kind}`, { method: 'POST', json: kind === 'stop' ? undefined : { prompt } });
-      if (kind !== 'stop') setText('');
+      if (kind !== 'stop') {
+        setText('');
+        att.clear();
+      }
       if (kind === 'resume') setData((d) => d && { ...d, question: null, session: { ...d.session, status: 'running' } });
       await load();
     } catch (err) {
@@ -1133,7 +1232,7 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
     }
     setBusy(false);
   };
-  const send = (kind) => text.trim() && act(kind, text.trim());
+  const send = (kind) => canSend && act(kind, withAttachments(text, att.items));
   const models = useModels(session.account);
   const changeModel = async (model) => {
     try {
@@ -1174,7 +1273,14 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
     p.key = base + ':' + seenKeys[base];
   }
   const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
-  const answer = data && data.answer && (!lastAssistant || lastAssistant.text.trim() !== data.answer.trim()) ? data.answer : '';
+  // inspect's answer is the end of the last finished turn, which is usually already a message: show it only when it is
+  // not (spacing aside). While a turn runs it is the previous turn's answer, so it would show twice.
+  const flat = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+  const answer = data && data.answer && !running && !messages.some((m) => m.role === 'assistant' && flat(m.text) === flat(data.answer))
+    && (!lastAssistant || flat(lastAssistant.text) !== flat(data.answer)) ? data.answer : '';
+  // a queued message that was already delivered stays in Aside's queue for a moment: show it once
+  const recentUser = new Set(messages.slice(-6).filter((m) => m.role === 'user').map((m) => flat(m.text)));
+  const queued = ((data && data.queued) || []).filter((q) => !recentUser.has(flat(q)));
 
   return html`
     <${Header} title=${session.title || (data ? 'Untitled' : '')} back=${back} st=${st}>
@@ -1199,11 +1305,11 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
           <button class="quiet" disabled=${earlier} onClick=${loadEarlier}>${earlier ? 'Loading…' : 'Load earlier'}</button>`}
         ${parts.map((m) => m.agents ? html`<${Subagents} key=${m.key} agents=${m.agents} colors=${agentColors} />`
           : m.steps ? html`<${Steps} key=${m.key} items=${m.steps} />`
-          : m.role === 'user' ? html`<div class="bubble" key=${m.key}>${m.text}</div>`
+          : m.role === 'user' ? html`<${UserBubble} key=${m.key} text=${m.text} />`
           : html`<${Markdown} key=${m.key} text=${m.text} />`)}
         ${answer && html`<${Markdown} text=${answer} />`}
         ${data && data.error && html`<div class="errorbox">${data.error}</div>`}
-        ${data && (data.queued || []).map((q) => html`<div class="bubble queued"><span>Queued</span>${q}</div>`)}
+        ${queued.map((q) => html`<${UserBubble} queued text=${q} />`)}
         ${running && html`<div class="working"><i></i><i></i><i></i></div>`}
       </div>
     </main>
@@ -1211,25 +1317,172 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
       ${status === 'waiting' && data && html`
         <${Question} question=${data.question} busy=${busy} onReply=${(reply) => act('resume', reply)} />`}
       <div class="box">
+        ${att.chips}
         <${Grow} value=${text} onInput=${setText} onSubmit=${() => send(running ? 'steer' : 'resume')} label="Message"
           placeholder=${running ? 'Steer or queue a follow-up' : status === 'waiting' ? 'Or type your own reply' : 'Reply'} />
         <div class="actions">
           <${Mic} onText=${(t) => setText((old) => addText(old, t))} />
+          ${att.button}
           ${running && html`
             <button class="chip danger" disabled=${busy} onClick=${() => act('stop')}><${Icon} name="stop" size=${16} />Stop</button>`}
           ${data && !running && html`
             <button class="chip" aria-label=${'Model: ' + (modelName(data.model, models) || 'default')} onClick=${() => setPicking(true)}>
               <span>${modelName(data.model, models) || 'Model'}</span>
             </button>`}
-          ${running && text.trim() && html`<button class="chip" disabled=${busy} onClick=${() => send('queue')}>Queue</button>`}
-          <button class="send" aria-label=${running ? 'Steer' : 'Send'} disabled=${busy || !text.trim()}
+          ${running && canSend && html`<button class="chip" disabled=${busy} onClick=${() => send('queue')}>Queue</button>`}
+          <button class="send" aria-label=${running ? 'Steer' : 'Send'} disabled=${busy || !canSend}
             onClick=${() => send(running ? 'steer' : 'resume')}><${Icon} name="up" size=${20} /></button>
         </div>
       </div>
     </footer>
     ${picking && html`
       <${ModelSheet} account=${session.account} models=${models} value=${data.model} onPick=${changeModel} onClose=${() => setPicking(false)} />`}
-    ${screen && html`<${ScreenSheet} id=${id} running=${running} onClose=${() => setScreen(false)} />`}`;
+    ${screen && html`<${ScreenSheet} id=${id} running=${running} onClose=${() => setScreen(false)} />`}
+    ${att.sheets}`;
+}
+
+// ---------- attachments ----------
+
+// Each attachment goes into the prompt as one line at the end. The agent reads the line; the bubble shows a chip.
+const ATTACH_RE = /^\[Attached (file|email): (.+)\]$/;
+const shortDate = (iso) => {
+  const d = new Date(iso);
+  return isNaN(d) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' });
+};
+
+function attachLine(a) {
+  if (a.kind === 'file') return `[Attached file: ${a.path}]`;
+  const subject = String(a.subject).replace(/"/g, "'");
+  return `[Attached email: "${subject}" from ${a.from || 'unknown'}, ${shortDate(a.timestamp)} (Gmail uid ${a.uid}, thread ${a.threadId}). Read it with gmail.getThread(${a.uid}, '${a.threadId}').]`;
+}
+
+const withAttachments = (text, items) =>
+  [text.trim(), items.filter((a) => !a.busy).map(attachLine).join('\n')].filter(Boolean).join('\n\n');
+
+// prompt text -> the words and the attachments at its end
+function splitAttachments(text) {
+  const lines = String(text || '').split('\n');
+  const chips = [];
+  while (lines.length) {
+    const last = lines[lines.length - 1];
+    const m = ATTACH_RE.exec(last.trim());
+    if (m) chips.unshift(m[1] === 'file' ? { kind: 'file', label: m[2].split('/').pop() } : { kind: 'email', label: (/^"(.*?)" from /.exec(m[2]) || [0, m[2]])[1] });
+    else if (!(chips.length && !last.trim())) break;
+    lines.pop();
+  }
+  return { text: lines.join('\n').trimEnd(), chips };
+}
+
+const AttachChip = ({ a, onRemove }) => html`
+  <span class=${'attach-chip' + (a.busy ? ' busy' : '')}>
+    <${Icon} name=${a.kind === 'email' ? 'mail' : 'file'} size=${14} />
+    <span>${a.label || a.name || a.subject}${a.busy ? '…' : ''}</span>
+    ${onRemove && html`<button aria-label="Remove attachment" onClick=${onRemove}><${Icon} name="close" size=${14} /></button>`}
+  </span>`;
+
+// A user message: its words, then its attachments as chips.
+function UserBubble({ text, queued }) {
+  const { text: words, chips } = splitAttachments(text);
+  return html`<div class=${'bubble' + (queued ? ' queued' : '')}>${queued && html`<span>Queued</span>`}${words}${chips.length > 0 && html`
+    <div class="attach-list">${chips.map((c) => html`<${AttachChip} a=${c} />`)}</div>`}</div>`;
+}
+
+// Gmail threads of one of the account's Google mailboxes, searchable. Tapping one attaches it.
+function EmailSheet({ account, onPick, onClose }) {
+  const boxKey = 'aside-pocket-mailbox-' + account;
+  const [q, setQ] = useState('');
+  const [uid, setUid] = useState(localStorage.getItem(boxKey) || '');
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const load = async (query, box) => {
+    setBusy(true);
+    setError('');
+    try {
+      const d = await api(`/api/emails?account=${encodeURIComponent(account)}&q=${encodeURIComponent(query)}${box !== '' ? '&uid=' + box : ''}`);
+      setData(d);
+    } catch (err) {
+      setError(err.status ? err.message : 'Mac unreachable — check Tailscale');
+    }
+    setBusy(false);
+  };
+  useEffect(() => { load('', uid); }, []);
+  const pickBox = (b) => {
+    localStorage.setItem(boxKey, b);
+    setUid(b);
+    load(q, b);
+  };
+  const mailboxes = (data && data.mailboxes) || [];
+  return html`
+    <${Sheet} label="Attach email" onClose=${onClose} render=${(close) => html`
+      <h2>Attach email</h2>
+      ${mailboxes.length > 1 && html`
+        <select class="mailbox" aria-label="Mailbox" value=${String(data.uid)} onChange=${(e) => pickBox(e.target.value)}>
+          ${mailboxes.map((b) => html`<option value=${String(b.uid)}>${b.email}</option>`)}
+        </select>`}
+      <form class="field" role="search" onSubmit=${(e) => { e.preventDefault(); e.target.querySelector('input').blur(); load(q, uid); }}>
+        <input type="search" aria-label="Search Gmail" placeholder="Search Gmail, e.g. from:alex invoice" autocapitalize="off" autocorrect="off"
+          autocomplete="off" spellcheck=${false} enterkeyhint="search" value=${q} onInput=${(e) => setQ(e.target.value)} />
+        <button class="btn" disabled=${busy}>${busy ? '…' : 'Search'}</button>
+      </form>
+      ${error && html`<p class="error" role="alert">${error}</p>`}
+      <div class="sheet-scroll">
+        ${!data && busy && html`<${Skeleton} n=${3} />`}
+        ${data && !data.results.length && !busy && html`<p class="hint">No emails found.</p>`}
+        ${data && html`
+          <ul class="accounts">
+            ${data.results.map((m) => html`
+              <${Choice} key=${m.threadId} title=${m.subject} meta=${[m.from, shortDate(m.timestamp)].filter(Boolean).join(' · ')}
+                onClick=${() => { onPick(m); close(); }} />`)}
+          </ul>`}
+      </div>`} />`;
+}
+
+// The attach button, the chips above the text and the sheets, for one composer.
+// The sheets go at the top of the screen, outside the composer, like the model sheet.
+function useAttach(account) {
+  const [items, setItems] = useState([]);
+  const [sheet, setSheet] = useState(''); // '' | 'menu' | 'email'
+  const input = useRef();
+  const fail = (err) => toast(err.status ? err.message : 'Mac unreachable — check Tailscale');
+  const upload = async (files) => {
+    for (const file of files) {
+      const key = Math.random().toString(36).slice(2);
+      setItems((old) => [...old, { kind: 'file', key, name: file.name || 'file', busy: true }]);
+      try {
+        const r = await api(`/api/uploads?account=${encodeURIComponent(account)}&name=${encodeURIComponent(file.name || 'photo.jpg')}`,
+          { method: 'POST', body: file, type: file.type || 'application/octet-stream' });
+        setItems((old) => old.map((a) => (a.key === key ? { ...a, busy: false, path: r.path, name: r.name } : a)));
+      } catch (err) {
+        setItems((old) => old.filter((a) => a.key !== key));
+        fail(err);
+      }
+    }
+  };
+  const addEmail = (m) => setItems((old) => (old.some((a) => a.threadId === m.threadId) ? old : [...old, { kind: 'email', key: m.threadId, ...m }]));
+  const remove = (key) => setItems((old) => old.filter((a) => a.key !== key));
+  return {
+    items,
+    clear: () => setItems([]),
+    uploading: items.some((a) => a.busy),
+    ready: items.filter((a) => !a.busy).length,
+    button: html`
+      <button class="btn mic" aria-label="Attach a file or an email" disabled=${!account} onClick=${() => setSheet('menu')}>
+        <${Icon} name="clip" size=${20} />
+      </button>`,
+    chips: items.length > 0 && html`
+      <div class="attach-list">${items.map((a) => html`<${AttachChip} key=${a.key} a=${a} onRemove=${() => remove(a.key)} />`)}</div>`,
+    sheets: html`
+      ${sheet === 'menu' && html`
+        <${Sheet} label="Attach" onClose=${() => setSheet('')} render=${(close) => html`
+          <h2>Attach</h2>
+          <input ref=${input} type="file" multiple hidden onChange=${(e) => { upload([...e.target.files]); e.target.value = ''; close(); }} />
+          <ul class="accounts">
+            <${Choice} title="File or photo" meta="From this phone, saved on the Mac for the agent" onClick=${() => input.current.click()} />
+            <${Choice} title="Email" meta="A Gmail thread the agent reads" onClick=${() => setSheet('email')} />
+          </ul>`} />`}
+      ${sheet === 'email' && html`<${EmailSheet} account=${account} onPick=${addEmail} onClose=${() => setSheet('')} />`}`,
+  };
 }
 
 // ---------- new task ----------
@@ -1254,13 +1507,17 @@ function NewTask({ st, account, draft, setDraft }) {
     setTemplates(list);
   };
   const text = draft.trim();
+  const att = useAttach(account);
+  const canStart = !att.uploading && Boolean(text || att.ready);
 
   const start = async () => {
-    if (busy || !draft.trim()) return;
+    if (busy || !canStart) return;
     setBusy(true);
     try {
-      const { id } = await api('/api/sessions', { method: 'POST', json: { prompt: draft.trim(), effort, account, model: model || undefined } });
+      const prompt = withAttachments(draft, att.items);
+      const { id } = await api('/api/sessions', { method: 'POST', json: { prompt, effort, account, model: model || undefined } });
       setDraft('');
+      att.clear();
       location.hash = '#/s/' + id;
     } catch (err) {
       toast(err.status ? err.message : 'Mac unreachable — check Tailscale');
@@ -1292,16 +1549,18 @@ function NewTask({ st, account, draft, setDraft }) {
     </main>
     <footer class="composer">
       <div class="box">
+        ${att.chips}
         <${Grow} tall value=${draft} onInput=${setDraft} onSubmit=${start} label="Task" placeholder="Describe the task" />
         <div class="actions">
           <${Mic} onText=${(t) => setDraft(addText(draft, t))} />
+          ${att.button}
           <button class="chip" aria-label=${'Model: ' + (modelName(model || models.default, models) || 'default')} onClick=${() => setSheet('model')}>
             <span>${modelName(model || models.default, models) || 'Model'}</span>
           </button>
           <button class="chip" aria-label=${'Effort: ' + effort} onClick=${() => setSheet('effort')}>
             ${effortLabel(effort)}
           </button>
-          <button class="send start" aria-label="Start" disabled=${busy || !draft.trim()} onClick=${start}>
+          <button class="send start" aria-label="Start" disabled=${busy || !canStart} onClick=${start}>
             <${Icon} name="up" size=${20} />
           </button>
         </div>
@@ -1309,7 +1568,8 @@ function NewTask({ st, account, draft, setDraft }) {
     </footer>
     ${sheet === 'model' && html`
       <${ModelSheet} account=${account} models=${models} value=${model} onPick=${pickModel} onClose=${() => setSheet('')} />`}
-    ${sheet === 'effort' && html`<${EffortSheet} value=${effort} onPick=${setEffort} onClose=${() => setSheet('')} />`}`;
+    ${sheet === 'effort' && html`<${EffortSheet} value=${effort} onPick=${setEffort} onClose=${() => setSheet('')} />`}
+    ${att.sheets}`;
 }
 
 // ---------- approvals ----------
@@ -1703,7 +1963,7 @@ function App() {
     try {
       const [list, h, acc] = await Promise.all([
         api('/api/sessions?filter=all&limit=2000'), api('/api/health'), api('/api/accounts')]);
-      setSessions(list.sessions);
+      setSessions(uniqueSessions(list.sessions));
       setHealth(h);
       setAccounts(acc.accounts);
       setLoaded(true);
@@ -1759,7 +2019,7 @@ function App() {
         if (event !== 'sessions') return;
         const changed = data.changed || [];
         const gone = new Set([...(data.removed || []), ...changed.map((s) => s.id)]);
-        if (gone.size) setSessions((old) => [...changed, ...old.filter((s) => !gone.has(s.id))].sort(byUpdated));
+        if (gone.size) setSessions((old) => uniqueSessions([...changed, ...old.filter((s) => !gone.has(s.id))]).sort(byUpdated));
       },
     });
     return () => {

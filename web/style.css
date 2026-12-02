@@ -989,3 +989,48 @@ button.routine-main:active { opacity: 0.6; }
   font-weight: 500;
 }
 .swipe-pin .icon { width: 18px; height: 18px; }
+
+/* ---------- draft cards (Aside's gmail-draft and friends) ---------- */
+
+.draft { display: grid; gap: 10px; padding: 14px 16px; border-radius: 16px; background: var(--card); color: var(--soft); min-width: 0; }
+.draft-head { display: flex; align-items: center; gap: 8px; min-height: 28px; color: var(--muted); font-size: 13px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; }
+.draft-head .iconbtn { margin: -8px -10px -8px auto; color: var(--soft); }
+.draft-rows { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 15px; }
+.draft-rows dt { color: var(--muted); }
+.draft-rows dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.draft-context { font-size: 14px; color: var(--muted); white-space: pre-wrap; }
+.draft-context b { color: var(--soft); font-weight: 600; }
+.draft-body { padding-top: 10px; border-top: var(--hair) solid var(--line-strong); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.draft .hint { margin: 0; }
+
+/* ---------- attachments ---------- */
+
+.attach-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.box > .attach-list { padding: 2px 0 6px; }
+.bubble .attach-list { margin-top: 8px; white-space: normal; }
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--soft);
+  font-size: 13px;
+}
+.attach-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-chip.busy { color: var(--muted); }
+.attach-chip button { display: grid; place-items: center; width: 24px; height: 24px; margin-right: -6px; border-radius: 50%; color: var(--muted); }
+.attach-chip .icon { flex: none; }
+.mailbox {
+  width: 100%;
+  height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--raised);
+  color: var(--text);
+  font-size: 16px;
+}

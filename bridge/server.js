@@ -140,6 +140,22 @@ const MEMORY_RE = /^[A-Za-z0-9_][A-Za-z0-9 _.\/-]*\.md$/ // path of a memory fil
 const REPL_FILE = `const b = await fs.readFile(__PATH__); if (b.length > 8000000) throw new Error('file too large'); console.log(JSON.stringify(Buffer.from(b).toString('base64')));`
 const FILE_RE = new RegExp('^' + ASIDE_DIR_RE + '/u/(\\d{1,2})/sessions/[A-Za-z0-9_-]+/[A-Za-z0-9 _./-]+\\.(png|jpe?g|gif|webp)$')
 
+// Gmail threads for the attach sheet: the account's Google mailboxes and the threads matching __Q__ in mailbox __UID__
+// (null = the first one). __Q__ and __UID__ are JSON built by the bridge.
+const REPL_EMAILS = `
+const q = __Q__, want = __UID__;
+const boxes = (await googleAccounts.list()).map((a) => ({ uid: a.accountId, email: a.email, name: a.name }));
+const box = boxes.find((b) => b.uid === want) || boxes[0];
+let results = [];
+if (box) {
+  const r = await gmail.search(box.uid, q);
+  results = r.results.slice(0, 25).map((t) => ({
+    uid: box.uid, threadId: t.threadId, subject: String(t.subject || '(no subject)').slice(0, 300), snippet: String(t.snippet || '').slice(0, 300),
+    from: (t.participants || []).slice(0, 3).map((p) => p.name || p.email).join(', '), timestamp: new Date(t.timestamp).toISOString(), unread: !!t.isUnread,
+  }));
+}
+console.log(JSON.stringify({ mailboxes: boxes, uid: box ? box.uid : null, results }));`
+
 const REPL_MARK_READ = `await aside.sessions.markRead('__ID__'); console.log('true');`
 
 const REPL_PROJECTS = `console.log(JSON.stringify(aside.projects.list().map((p) => ({ id: p.id, name: p.name, color: p.color || null }))))`
@@ -225,7 +241,17 @@ function serveStatic(pathname, res) {
   fs.createReadStream(file).pipe(res)
 }
 
-export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } = {}) {
+// a file name from the phone -> one safe for the Mac's disk (no folders, no dot files, at most 120 characters)
+export function safeName(name) {
+  const base = String(name || '').split(/[\\/]/).pop().normalize('NFC')
+    .replace(/[^\p{L}\p{N} ._()-]+/gu, '_').replace(/^[ .]+/, '').replace(/\s+/g, ' ').trim()
+  if (!base) return 'file'
+  const dot = base.lastIndexOf('.')
+  const ext = dot > 0 ? base.slice(dot).slice(0, 16) : ''
+  return base.slice(0, 120 - ext.length).replace(/\.$/, '') + (dot > 0 && base.length > 120 ? ext : '')
+}
+
+export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, asideDir = path.join(os.homedir(), '.aside') } = {}) {
   const config = loadConfig(dir)
   const aside = createCli(config.asideCli)
   run = run || aside.run
@@ -306,6 +332,18 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
     return mapSessionList(list, extra).map((s) => ({ ...s, account }))
   }
 
+  // one entry per account:id. Aside can list a session twice (a routine run that is also a root, a list page that
+  // moved while it was read); the phone then showed the same chat twice.
+  function uniqueSessions(list) {
+    const seen = new Set()
+    return list.filter((s) => {
+      const key = s.account + ':' + s.id
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }
+
   // pinned sessions, "<account>:<id>", kept on the Mac so every paired phone sees the same pins
   const PINS_FILE = path.join(dir, 'pins.json')
   let pins
@@ -327,7 +365,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
         at: Date.now(),
         promise: getAccounts()
           .then((accounts) => Promise.all(accounts.filter((a) => a.connected).map((a) => accountSessions(a.id))))
-          .then((lists) => lists.flat()
+          .then((lists) => uniqueSessions(lists.flat())
             .map((s) => ({ ...s, pinned: pins.has(s.account + ':' + s.id) }))
             .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1)))
           .catch((e) => {
@@ -582,6 +620,32 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth } 
       const data = await repl(REPL_FILE.replace('__PATH__', JSON.stringify(file)), await checkAccount('u' + m[1]))
       res.writeHead(200, { 'Content-Type': TYPES['.' + m[2]] || 'image/jpeg', 'Cache-Control': 'private, max-age=3600' })
       return res.end(Buffer.from(data, 'base64'))
+    }
+
+    // a file from the phone, saved in the account's Aside folder so the agent can open it: the app puts the path in the prompt
+    if (route === 'POST /api/uploads') {
+      const account = await checkAccount(url.searchParams.get('account') || 'u0')
+      const name = safeName(url.searchParams.get('name'))
+      const data = await readBody(req, 25 * 1024 * 1024)
+      if (!data.length) throw fail(400, 'empty file')
+      const folder = path.join(asideDir, 'u', account.slice(1), 'pocket-uploads')
+      fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
+      let file = path.join(folder, stamp + '-' + name)
+      for (let n = 2; fs.existsSync(file); n++) file = path.join(folder, stamp + '-' + n + '-' + name)
+      fs.writeFileSync(file, data, { mode: 0o600 })
+      return sendJson(res, 200, { path: file, name, size: data.length })
+    }
+
+    // Gmail threads to attach: the agent gets the thread id and reads it with gmail.getThread
+    if (route === 'GET /api/emails') {
+      const account = await checkAccount(url.searchParams.get('account') || 'u0')
+      const q = (url.searchParams.get('q') || '').trim() || 'in:inbox'
+      if (q.length > 300) throw fail(400, 'bad q')
+      const uid = url.searchParams.get('uid')
+      if (uid != null && uid !== '' && !/^\d{1,2}$/.test(uid)) throw fail(400, 'bad uid')
+      const code = REPL_EMAILS.replace('__Q__', () => JSON.stringify(q)).replace('__UID__', () => (uid ? String(Number(uid)) : 'null'))
+      return sendJson(res, 200, await repl(code, account))
     }
 
     if (route === 'GET /api/accounts') return sendJson(res, 200, { accounts: await getAccounts() })

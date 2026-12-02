@@ -166,7 +166,11 @@ function fakeAside() {
       return ok({ profiles })
     }
     if (args[0] === 'session' && args[1] === 'list') {
-      if (account === 'u0:p1') return ok({ sessions: [rawSession('u0-old-session', '2026-01-01T00:00:00.000Z'), rawSession('u0-new-session', '2026-01-03T00:00:00.000Z')] })
+      if (account === 'u0:p1') {
+        const list = [rawSession('u0-old-session', '2026-01-01T00:00:00.000Z'), rawSession('u0-new-session', '2026-01-03T00:00:00.000Z')]
+        if (state.dupList) list.push(rawSession('u0-new-session', '2026-01-03T00:00:00.000Z'))
+        return ok({ sessions: list })
+      }
       if (account === 'u2:q9' && !state.u2ListFails) return ok({ sessions: [rawSession('u2-mid-session', '2026-01-02T00:00:00.000Z')] })
       return { ok: false, stdout: '', stderr: 'Error: profile is not connected' }
     }
@@ -191,6 +195,10 @@ function fakeAside() {
         return ok(replOut({ default: model('default-model'), others: [model('new-model'), model('custom-model'), null] }))
       }
       if (code.includes('sessions.update')) return ok(replOut(true))
+      if (code.includes('gmail.search')) {
+        return ok(replOut({ mailboxes: [{ uid: 0, email: 'a@example.com' }, { uid: 2, email: 'b@example.com' }], uid: 2,
+          results: [{ uid: 2, threadId: 'thread-f:1', subject: 'Invoice', snippet: 's', from: 'Alex', timestamp: '2026-01-01T00:00:00.000Z', unread: false }] }))
+      }
       if (code.includes('sessions.messages')) return ok(replOut({ suspension: null, messages: [{ role: 'user', text: 'hi', ts: 1 }], more: true }))
       if (code.includes('attachBrowserTab')) return ok(replOut(state.tabOpen ? Buffer.from('jpeg bytes').toString('base64') : null))
       if (code.includes('runs: [...runs.values()]')) { // suspended root sessions + recent routine runs
@@ -236,14 +244,16 @@ function fakeAside() {
 async function startFake(t, config = {}) {
   const aside = fakeAside()
   const dir = tmpDir(config)
-  const app = createApp({ dir, run: aside.run, start: aside.start, health: async () => null })
+  const asideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aside-pocket-aside-'))
+  t.after(() => fs.rmSync(asideDir, { recursive: true, force: true }))
+  const app = createApp({ dir, run: aside.run, start: aside.start, health: async () => null, asideDir })
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
   t.after(() => app.close())
   const base = `http://127.0.0.1:${app.server.address().port}`
   const headers = { ...LOGIN, Authorization: `Bearer ${redeemPairCode(dir, createPairCode(dir))}` }
   const get = (url) => fetch(base + url, { headers })
   const post = (url, body) => fetch(base + url, { method: 'POST', headers, body: JSON.stringify(body) })
-  return { ...aside, base, get, post, dir }
+  return { ...aside, base, get, post, dir, asideDir, headers }
 }
 
 test('account selector is uN:<id of the connected profile>; an account with no open profile is skipped', async (t) => {
@@ -554,4 +564,34 @@ test('voice: an empty recording is a clear 400, not a Groq call', async (t) => {
   const res = await fetch(base + '/api/voice', { method: 'POST', headers, body: Buffer.alloc(40) })
   assert.equal(res.status, 400)
   assert.match((await res.json()).error, /no audio was recorded on the phone/)
+})
+
+test('a session Aside lists twice is in the session list once', async (t) => {
+  const { get, state } = await startFake(t)
+  state.dupList = true
+  const { sessions } = await (await get('/api/sessions')).json()
+  assert.deepEqual(sessions.map((s) => s.id), ['u0-new-session', 'u2-mid-session', 'u0-old-session'])
+})
+
+test('uploads: saved in the account folder with a safe name, 0600, never overwritten', async (t) => {
+  const { base, headers, asideDir } = await startFake(t)
+  const up = (name, body, account = 'u2') => fetch(`${base}/api/uploads?account=${account}&name=${encodeURIComponent(name)}`, { method: 'POST', headers, body })
+  const a = await (await up('../../evil name.pdf', 'pdf bytes')).json()
+  assert.equal(path.dirname(a.path), path.join(asideDir, 'u', '2', 'pocket-uploads'))
+  assert.match(path.basename(a.path), /^\d{8}-\d{6}-evil name\.pdf$/)
+  assert.equal(fs.readFileSync(a.path, 'utf8'), 'pdf bytes')
+  assert.equal(fs.statSync(a.path).mode & 0o777, 0o600)
+  const b = await (await up('../../evil name.pdf', 'other')).json()
+  assert.notEqual(b.path, a.path)
+  assert.equal((await up('x.txt', '')).status, 400)
+  assert.equal((await up('x.txt', 'x', 'u1')).status, 400)
+})
+
+test('emails: Gmail threads of the picked mailbox, the query passed as JSON', async (t) => {
+  const { get, calls } = await startFake(t)
+  const d = await (await get('/api/emails?account=u2&uid=2&q=' + encodeURIComponent("from:alex 'x`${y}"))).json()
+  assert.equal(d.results[0].threadId, 'thread-f:1')
+  const code = calls.find((c) => String(c.at(-1)).includes('gmail.search')).at(-1)
+  assert.ok(code.includes('const q = "from:alex \'x`${y}", want = 2;'))
+  assert.equal((await get('/api/emails?account=u2&uid=abc')).status, 400)
 })

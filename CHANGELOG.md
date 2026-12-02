@@ -2,6 +2,19 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-01
+
+### Added
+
+- Attach a file, a photo or an email to a new task or a reply. Files are saved on the Mac in the account's `pocket-uploads` folder and the path goes into the prompt; emails are picked from a Gmail search per mailbox and the agent reads the thread itself. Attachments show as chips in the thread. New endpoints `POST /api/uploads` and `GET /api/emails`.
+- Aside draft cards (`gmail-draft`, `imessage-draft`, `linkedin-draft`, `slack-draft`, `calendar-event-draft`, `tweet`, `x-tweet-draft`, `linkedin-post`, `linkedin-post-draft`) render as cards with a copy button instead of raw JSON.
+
+### Fixed
+
+- A pinned session that was running or waiting showed twice in the inbox (under Pinned and under Running or Waiting); it now shows under Pinned only.
+- A session listed twice by Aside, or by a refresh racing a stream update, showed twice. The bridge and the app now keep one entry per account and session.
+- While a turn runs, the previous turn's answer and already delivered queued messages no longer show a second time.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added
