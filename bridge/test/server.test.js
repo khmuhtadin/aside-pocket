@@ -70,7 +70,7 @@ test('auth: 401 without or with a wrong token, 200 with the paired token', async
   const auth = { ...LOGIN, Authorization: `Bearer ${token}` }
   const health = await fetch(`${base}/api/health`, { headers: auth })
   assert.equal(health.status, 200)
-  assert.deepEqual(await health.json(), { ok: true, version: VERSION, features: { routineRetry: false }, aside: { version: '1.0', ready: true, status: 'idle' }, running: 1 })
+  assert.deepEqual(await health.json(), { ok: true, version: VERSION, features: { routineRetry: false, answer: true, uploads: true }, aside: { version: '1.0', ready: true, status: 'idle' }, running: 1 })
 
   const list = await (await fetch(`${base}/api/sessions?filter=done&limit=2`, { headers: auth })).json()
   assert.deepEqual(list.sessions.map((s) => s.status), ['done', 'failed'])
@@ -471,7 +471,7 @@ const sessionCalls = (calls) => calls.filter((c) => c[0] === 'session' && ['resu
 
 test('routine retry is off by default: resume, steer and queue on a routine run are 403', async (t) => {
   const { get, post, calls } = await startFake(t)
-  assert.deepEqual((await (await get('/api/health')).json()).features, { routineRetry: false })
+  assert.deepEqual((await (await get('/api/health')).json()).features, { routineRetry: false, answer: true, uploads: true })
   for (const action of ['resume', 'steer', 'queue']) {
     const res = await post(`/api/sessions/u2-run-session/${action}`, { prompt: 'again' })
     assert.equal(res.status, 403, action)
@@ -495,7 +495,7 @@ test('routine retry is off by default: resume, steer and queue on a routine run 
 
 test('routine retry switched on in config.json: retry works and routines carry the permission mode', async (t) => {
   const { get, post, calls } = await startFake(t, { allowRoutineRetry: true })
-  assert.deepEqual((await (await get('/api/health')).json()).features, { routineRetry: true })
+  assert.deepEqual((await (await get('/api/health')).json()).features, { routineRetry: true, answer: true, uploads: true })
   for (const action of ['resume', 'steer', 'queue']) {
     assert.deepEqual(await (await post(`/api/sessions/u2-run-session/${action}`, { prompt: 'again' })).json(), { ok: true }, action)
   }

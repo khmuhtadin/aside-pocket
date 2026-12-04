@@ -85,23 +85,48 @@ function schedule(rrule) {
   return text;
 }
 
-// What a waiting session wants. The bridge sends { suspension, toolQuestion }: an approval
-// ({ request: { scope: { type, path, mode } } }) or ask_user_question arguments ({ questions: [...] }).
+// What a waiting session wants. The bridge sends { suspension, toolQuestion }. Aside has three kinds of waiting:
+// an approval (Allow / Deny, request.scope says for what), an action confirmation (Confirm / Cancel before a send or
+// post, request.title and request.message) and a question from ask_user_question (request.questions).
 function readQuestion(q) {
-  if (q == null) return { text: '', options: [], raw: '' };
-  if (typeof q !== 'object') return { text: String(q), options: [], raw: '' };
-  const ask = q.toolQuestion || q;
-  if (Array.isArray(ask.questions) && ask.questions.length) {
-    const text = ask.questions.map((x) => x.question).join('\n\n');
-    const options = ask.questions.length === 1 ? (ask.questions[0].options || []).map((o) => o.label) : [];
-    return { text, options, raw: '' };
+  const none = { kind: '', id: null, title: '', text: '', questions: [], raw: '' };
+  if (q == null) return none;
+  if (typeof q !== 'object') return { ...none, text: String(q) };
+  const sus = q.suspension && typeof q.suspension === 'object' ? q.suspension : null;
+  const req = (sus && sus.request) || {};
+  const id = (sus && sus.id) || null;
+  const asked = (sus && sus.kind === 'ask-user-question' && req.questions) || (q.toolQuestion && q.toolQuestion.questions) || q.questions;
+  if (Array.isArray(asked) && asked.length) {
+    const questions = asked.map((x) => ({
+      question: String(x.question || ''), header: String(x.header || ''), multiple: !!x.multiple,
+      options: (x.options || []).map((o) => (o && typeof o === 'object' ? String(o.label || '') : String(o))).filter(Boolean),
+    }));
+    return { ...none, kind: 'question', id, questions, text: questions.map((x) => x.question).join('\n\n') };
   }
-  const scope = (q.suspension || q).request && (q.suspension || q).request.scope;
-  if (scope && scope.path) return { text: `Wants to ${scope.mode || 'use'} ${scope.path}`, options: [], raw: '' };
+  if (sus && sus.kind === 'action-confirmation') {
+    return { ...none, kind: 'confirm', id, title: String(req.title || ''), text: String(req.message || req.title || 'Confirm this action?') };
+  }
+  const scope = req.scope;
+  if ((sus && sus.kind === 'approval') || scope) {
+    let text = 'Allow Aside to do this action?';
+    if (scope && scope.type === 'computer') text = scope.app && scope.app.name ? `Allow Aside to use ${scope.app.name}?` : 'Let Aside use your mouse and keyboard?';
+    else if (scope && scope.path) text = `Allow Aside to ${scope.mode || 'use'} ${scope.path}?`;
+    return { ...none, kind: 'approval', id, text, background: !!(scope && scope.type === 'computer' && !scope.foreground) };
+  }
   const text = ['question', 'text', 'prompt'].map((k) => q[k]).filter((v) => typeof v === 'string' && v).join('\n\n');
-  const options = (Array.isArray(q.options) ? q.options : []).map((o) =>
-    o && typeof o === 'object' ? String(o.label || o.text || o.title || o.value || JSON.stringify(o)) : String(o));
-  return { text, options, raw: text ? '' : JSON.stringify(q, null, 2) };
+  return { ...none, text, raw: text ? '' : JSON.stringify(sus || q, null, 2) };
+}
+
+// The owner's answer -> Aside, through the bridge, which clicks it into Aside's own card. Sending text with resume
+// instead would interrupt the waiting tool call and the agent would ask again. A bridge older than 0.4 has no answer
+// route (404): it gets the old text reply.
+async function answerSession(id, rq, reply, fallbackText) {
+  try {
+    await api(`/api/sessions/${id}/answer`, { method: 'POST', json: { suspensionId: (rq && rq.id) || undefined, ...reply } });
+  } catch (err) {
+    if (err.status !== 404 || !fallbackText || /session/i.test(err.message)) throw err;
+    await api(`/api/sessions/${id}/resume`, { method: 'POST', json: { prompt: fallbackText } });
+  }
 }
 
 function urlBase64ToUint8Array(base64url) {
@@ -361,6 +386,8 @@ function Header({ title, back, st, children }) {
       </div>
       ${!online && html`<div class="banner" role="alert">Mac unreachable — check Tailscale</div>`}
       ${online && health && !health.aside && html`<div class="banner" role="alert">Aside is not running on the Mac</div>`}
+      ${online && health && health.aside && !(health.features && health.features.answer) && html`
+        <div class="banner" role="alert">The bridge on the Mac is still the old version. Restart it so approvals and attachments work.</div>`}
     </header>`;
 }
 
@@ -1041,19 +1068,55 @@ function Steps({ items }) {
     </div>`;
 }
 
-function Question({ question, busy, onReply }) {
+// The card for a waiting session, in the thread and on the Approvals tab. onAnswer(reply, fallbackText).
+function Question({ question, busy, onAnswer, compact }) {
   const q = readQuestion(question);
+  const [picked, setPicked] = useState({}); // question index -> chosen labels
+  useEffect(() => setPicked({}), [q.id]);
+  const instant = q.kind === 'question' && q.questions.length === 1 && !q.questions[0].multiple;
+  const toggle = (i, label, multiple) => setPicked((p) => {
+    const cur = p[i] || [];
+    return { ...p, [i]: multiple ? (cur.includes(label) ? cur.filter((l) => l !== label) : [...cur, label]) : [label] };
+  });
+  const complete = q.kind === 'question' && q.questions.every((x, i) => (picked[i] || []).length > 0 || !x.options.length)
+    && q.questions.some((x, i) => (picked[i] || []).length > 0);
+  const Text = compact ? ({ text }) => html`<p class="preview">${inline(text)}</p>` : Markdown;
   return html`
-    <div class="question">
-      <div class="label">Waiting for you</div>
-      ${q.text && html`<${Markdown} text=${q.text} />`}
-      ${q.raw && html`<pre>${q.raw}</pre>`}
+    <div class=${compact ? 'question compact' : 'question'}>
+      ${!compact && html`<div class="label">Waiting for you</div>`}
+      ${q.kind === 'confirm' && q.title && html`<div class="row-title strong">${q.title}</div>`}
+      ${q.kind === 'question' ? q.questions.map((x, i) => html`
+        <div class="ask">
+          ${q.questions.length > 1 && x.header && html`<div class="label">${x.header}</div>`}
+          ${x.question && html`<${Text} text=${x.question} />`}
+          ${x.options.length > 0 && html`<div class="replies">
+            ${x.options.map((o) => instant
+              ? html`<button class="btn" disabled=${busy} onClick=${() => onAnswer({ action: 'answer', answers: [{ labels: [o] }] }, o)}>${o}</button>`
+              : html`<button class="btn" aria-pressed=${(picked[i] || []).includes(o) ? 'true' : 'false'} disabled=${busy}
+                  onClick=${() => toggle(i, o, x.multiple)}>${o}</button>`)}
+          </div>`}
+        </div>`) : html`
+        ${q.text && html`<${Text} text=${q.text} />`}
+        ${q.raw && !compact && html`<pre>${q.raw}</pre>`}`}
       <div class="replies">
-        ${q.options.map((o) => html`<button class="btn" disabled=${busy} onClick=${() => onReply(o)}>${o}</button>`)}
-        ${!q.options.length && html`
-          <button class="btn primary" disabled=${busy} onClick=${() => onReply('Approve')}>Approve</button>
-          <button class="btn" disabled=${busy} onClick=${() => onReply('Reject')}>Reject</button>`}
+        ${q.kind === 'approval' && html`
+          <button class="btn primary" disabled=${busy} onClick=${() => onAnswer({ action: 'allow' }, 'Approve')}>${q.background ? 'Allow for this task' : 'Allow'}</button>
+          ${q.background && html`<button class="btn" disabled=${busy} onClick=${() => onAnswer({ action: 'always' }, 'Approve')}>Always allow</button>`}
+          <button class="btn" disabled=${busy} onClick=${() => onAnswer({ action: 'deny' }, 'Reject')}>Deny</button>`}
+        ${q.kind === 'confirm' && html`
+          <button class="btn primary" disabled=${busy} onClick=${() => onAnswer({ action: 'confirm' }, 'Confirm')}>Confirm</button>
+          <button class="btn" disabled=${busy} onClick=${() => onAnswer({ action: 'cancel' }, 'Cancel')}>Cancel</button>`}
+        ${q.kind === 'question' && !instant && html`
+          <button class="btn primary" disabled=${busy || !complete}
+            onClick=${() => onAnswer({ action: 'answer', answers: q.questions.map((x, i) => ({ labels: picked[i] || [] })) })}>Submit</button>`}
+        ${q.kind === 'question' && html`
+          <button class="btn ghost" disabled=${busy} onClick=${() => onAnswer({ action: 'cancel' })}>Cancel</button>`}
+        ${!q.kind && html`
+          <button class="btn primary" disabled=${busy} onClick=${() => onAnswer({ action: 'allow' }, 'Approve')}>Approve</button>
+          <button class="btn" disabled=${busy} onClick=${() => onAnswer({ action: 'deny' }, 'Reject')}>Reject</button>`}
       </div>
+      ${!compact && q.kind === 'question' && html`<p class="hint">Or type your own answer below.</p>`}
+      ${!compact && q.kind === 'confirm' && html`<p class="hint">Or type what Aside should do instead.</p>`}
     </div>`;
 }
 
@@ -1232,7 +1295,36 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
     }
     setBusy(false);
   };
-  const send = (kind) => canSend && act(kind, withAttachments(text, att.items));
+  // answers to a waiting session go through /answer, never through resume (see answerSession)
+  const rq = status === 'waiting' && data ? readQuestion(data.question) : null;
+  const reply = async (r, fallbackText, clearText) => {
+    if (busy) return;
+    setBusy(true);
+    stick.current = true;
+    try {
+      await answerSession(id, rq, r, fallbackText);
+      if (clearText) {
+        setText('');
+        att.clear();
+      }
+      setData((d) => d && { ...d, question: null, session: { ...d.session, status: 'running' } });
+      await load();
+    } catch (err) {
+      toast(err.status ? err.message : 'Mac unreachable — check Tailscale');
+      load();
+    }
+    setBusy(false);
+  };
+  const send = (kind) => {
+    if (!canSend) return;
+    const prompt = withAttachments(text, att.items);
+    if (rq && kind === 'resume') {
+      if (rq.kind === 'question' && rq.questions.length === 1) return reply({ action: 'answer', answers: [{ text: prompt }] }, prompt, true);
+      if (rq.kind === 'confirm') return reply({ action: 'confirm', text: prompt }, prompt, true);
+      if (rq.kind === 'approval') return toast('Tap Allow or Deny first');
+    }
+    act(kind, prompt);
+  };
   const models = useModels(session.account);
   const changeModel = async (model) => {
     try {
@@ -1315,11 +1407,11 @@ function Thread({ id, st, live, back, onArchive, onRead, onAccount, onPin }) {
     </main>
     <footer class="composer">
       ${status === 'waiting' && data && html`
-        <${Question} question=${data.question} busy=${busy} onReply=${(reply) => act('resume', reply)} />`}
+        <${Question} question=${data.question} busy=${busy} onAnswer=${(r, fallback) => reply(r, fallback)} />`}
       <div class="box">
         ${att.chips}
         <${Grow} value=${text} onInput=${setText} onSubmit=${() => send(running ? 'steer' : 'resume')} label="Message"
-          placeholder=${running ? 'Steer or queue a follow-up' : status === 'waiting' ? 'Or type your own reply' : 'Reply'} />
+          placeholder=${running ? 'Steer or queue a follow-up' : !rq ? 'Reply' : rq.kind === 'approval' ? 'Allow or Deny above first' : rq.kind === 'confirm' ? 'Or tell Aside what to do instead' : 'Or type your own answer'} />
         <div class="actions">
           <${Mic} onText=${(t) => setText((old) => addText(old, t))} />
           ${att.button}
@@ -1444,7 +1536,8 @@ function useAttach(account) {
   const [items, setItems] = useState([]);
   const [sheet, setSheet] = useState(''); // '' | 'menu' | 'email'
   const input = useRef();
-  const fail = (err) => toast(err.status ? err.message : 'Mac unreachable — check Tailscale');
+  const fail = (err) => toast(err.status === 404 ? 'The bridge on the Mac is outdated: restart it, then attach again'
+    : err.status === 413 ? 'That file is over 25 MB' : err.status ? err.message : 'Mac unreachable — check Tailscale');
   const upload = async (files) => {
     for (const file of files) {
       const key = Math.random().toString(36).slice(2);
@@ -1472,13 +1565,22 @@ function useAttach(account) {
       </button>`,
     chips: items.length > 0 && html`
       <div class="attach-list">${items.map((a) => html`<${AttachChip} key=${a.key} a=${a} onRemove=${() => remove(a.key)} />`)}</div>`,
+    // the file input sits inside its label: a real tap opens the iOS picker, a scripted click() on a hidden input does not always
     sheets: html`
       ${sheet === 'menu' && html`
         <${Sheet} label="Attach" onClose=${() => setSheet('')} render=${(close) => html`
           <h2>Attach</h2>
-          <input ref=${input} type="file" multiple hidden onChange=${(e) => { upload([...e.target.files]); e.target.value = ''; close(); }} />
           <ul class="accounts">
-            <${Choice} title="File or photo" meta="From this phone, saved on the Mac for the agent" onClick=${() => input.current.click()} />
+            <li>
+              <label class="account">
+                <input ref=${input} class="file-input" type="file" multiple
+                  onChange=${(e) => { const files = [...e.target.files]; e.target.value = ''; if (files.length) upload(files); close(); }} />
+                <span class="row-text">
+                  <span class="row-title strong">File or photo</span>
+                  <span class="row-meta">From this phone, saved on the Mac for the agent</span>
+                </span>
+              </label>
+            </li>
             <${Choice} title="Email" meta="A Gmail thread the agent reads" onClick=${() => setSheet('email')} />
           </ul>`} />`}
       ${sheet === 'email' && html`<${EmailSheet} account=${account} onPick=${addEmail} onClose=${() => setSheet('')} />`}`,
@@ -1581,17 +1683,16 @@ function Approval({ s, who, onRefresh }) {
     api('/api/sessions/' + s.id).then((d) => setQuestion(d.question), () => setQuestion(null));
   }, [s.updatedAt]);
 
-  const reply = async (prompt) => {
+  const onAnswer = async (r, fallbackText) => {
     setBusy(true);
     try {
-      await api(`/api/sessions/${s.id}/resume`, { method: 'POST', json: { prompt } });
+      await answerSession(s.id, readQuestion(question), r, fallbackText);
       await onRefresh();
     } catch (err) {
       toast(err.status ? err.message : 'Mac unreachable — check Tailscale');
     }
     setBusy(false);
   };
-  const q = readQuestion(question);
   return html`
     <li class="card approval">
       ${who && html`<div class="label">${who}</div>`}
@@ -1599,14 +1700,9 @@ function Approval({ s, who, onRefresh }) {
         <span class="row-title strong">${s.title || 'Untitled'}</span><time>${ago(s.updatedAt)}</time>
         <${Icon} name="chevron" size=${18} />
       </a>
-      ${question === undefined ? html`<${Skeleton} n=${1} />` : html`<p class="preview">${q.text ? inline(q.text) : q.raw || 'Needs your answer.'}</p>`}
-      <div class="replies">
-        ${q.options.map((o) => html`<button class="btn" disabled=${busy} onClick=${() => reply(o)}>${o}</button>`)}
-        ${!q.options.length && html`
-          <button class="btn primary" disabled=${busy} onClick=${() => reply('Approve')}>Approve</button>
-          <button class="btn" disabled=${busy} onClick=${() => reply('Reject')}>Reject</button>`}
-        <a class="btn ghost" href=${'#/s/' + s.id}>Open</a>
-      </div>
+      ${question === undefined ? html`<${Skeleton} n=${1} />` : question ? html`<${Question} compact question=${question} busy=${busy} onAnswer=${onAnswer} />`
+        : html`<p class="preview">Needs your answer.</p>`}
+      <div class="replies"><a class="btn ghost" href=${'#/s/' + s.id}>Open</a></div>
     </li>`;
 }
 
@@ -1619,7 +1715,7 @@ function Approvals({ st, sessions, who, onRefresh }) {
       ${!waiting.length && html`
         <div class="empty">
           <p>Nothing is waiting for you.</p>
-          <p class="hint">Only sessions started in Aside itself can stop and wait for an answer. Tasks started from here run under Guard permission and do not ask.</p>
+          <p class="hint">Approvals, confirmations and questions from Aside show up here. Tasks started from Pocket run under Guard permission and do not stop to ask.</p>
         </div>`}
     <//>`;
 }

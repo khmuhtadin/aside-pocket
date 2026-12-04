@@ -516,6 +516,13 @@ pre {
 }
 .question .label { color: var(--warn); }
 .replies { display: flex; flex-wrap: wrap; gap: 8px; }
+.question.compact { padding: 0; background: none; max-height: none; }
+.question .ask { display: grid; gap: 8px; }
+.question .btn[aria-pressed="true"] { background: var(--text); color: var(--ink); }
+.question .hint { margin: 0; }
+/* the attach picker's input: tappable through its label, invisible, never display:none */
+.file-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; clip-path: inset(50%); }
+label.account { cursor: pointer; position: relative; }
 
 .newtask { display: grid; place-items: center; }
 

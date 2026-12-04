@@ -144,7 +144,19 @@ Inferred, not verified:
 
 What the bridge does: a session is waiting when its status is `suspended` or its `suspension` is non-empty. For root sessions it gets `suspension` from `aside.sessions.list({limit:200})`. In the detail view it also treats a non-empty `toolState.question` as waiting and passes both objects to the app as `question`.
 
-There is no CLI command to answer a question or grant an approval. The bridge sends the owner's reply with `session resume`. That has not been tested against a live suspended session, so it may not release the approval.
+There is no CLI command to answer a question or grant an approval. Verified on 2026-12-04: a `session resume` (any new prompt) on a suspended session interrupts the waiting tool call. Its `toolResult` becomes `Session interrupted by user.` (`isError:true`), the prompt runs as a new turn, and the agent usually asks again. So the bridge never answers with `resume`.
+
+What Aside's own UI does: the card calls `sessions.resolveSuspension({sessionId, toolCallId, suspensionId, response})` on the daemon. Kinds and buttons seen in the Aside UI bundle (components 1.26.1126):
+
+| `suspension.kind` | request | buttons | response |
+|-|-|-|-|
+| `approval` | `{scope: {type: file, path, mode} \| {type: computer, app, foreground}}` | Allow, Deny (background computer use: Allow for this task, Always allow, Deny) | `{verdict: allow\|deny, always, account}` |
+| `action-confirmation` | `{title, message, artifact}` | Confirm, Cancel, Custom answer (typed text turns Confirm into Send instructions) | `{verdict: confirm\|cancel, instruction?}` |
+| `ask-user-question` | `{questions: [...]}` | the options, Custom answer, Cancel, Continue / Submit | `{answers: [...]}`; Cancel interrupts |
+
+The daemon endpoint needs Aside's own auth, so the bridge clicks the same card instead (`bridge/repl/answer.js`, verified live on an `ask-user-question` card: the tool result read "Received response."). The task page lives at `chrome-extension://<Aside id>/main.html#/u/<n>/tasks/<id>`; the extension origin is read from the new tab page. A task page leaves the agent tab group, so `closeTab()` only detaches it: the snippet closes it with `chrome.tabs.getCurrent` + `chrome.tabs.remove` from inside the page.
+
+Aside 2.0 ("starts with a browser update", December 2026) may change the task page, the card markup or the labels. When answering starts failing with `no-button`, re-read the card (`[data-chat-input-form] button`) and update the snippet; prefer a CLI command if v2 adds one.
 
 Sessions started from the CLI cannot reach this state. They run with `runtimeConfig.unattended:true`, have no ask-user tool, and a Guard denial fails the tool call instead of prompting. Waiting can only come from sessions started in the Aside UI or by routines.
 
@@ -251,7 +263,7 @@ Agents save images into their session folder, `~/.aside/u/<n>/sessions/<id>/`, a
 ## Limits
 
 - Sessions started from the CLI are unattended. They cannot ask questions or request approvals. A denied action fails.
-- There is no way to answer a question or approve from the CLI, only `steer` or `resume` with text.
+- There is no way to answer a question or approve from the CLI. `steer` or `resume` with text interrupts the waiting call; the bridge answers through Aside's task page instead.
 - Aside has no event stream. The bridge polls.
 - The CLI has no transcript command. Transcripts come through `repl` and `aside.sessions.messages`.
 - Archived CLI sessions are purged and cannot be resumed.
@@ -270,6 +282,6 @@ Agents save images into their session folder, `~/.aside/u/<n>/sessions/<id>/`, a
 - `aside.device.listPendingConnections`, `approveConnection`.
 - `aside host use`, `aside account use`, `aside login`, `aside logout`, `aside update`, `aside --update`.
 - `--permission full-access` on `exec`. Always pass `--permission guard`.
-- `attachActiveBrowserTab()`, or `attachBrowserTab` on anything other than a session's own `activeTabTargetId`.
+- `attachActiveBrowserTab()`, or `attachBrowserTab` on anything other than a session's own `activeTabTargetId`. The only tab the bridge opens itself is the task page in `bridge/repl/answer.js`, and it closes it again.
 - Any direct read or write under `~/.aside/`, and any daemon endpoint other than `GET /health`.
 - Logging transcript content, tool results, `systemPrompt`, memory or `listBrowserTabs()` output.

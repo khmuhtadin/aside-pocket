@@ -117,3 +117,40 @@ export function transitions(prev, cur) {
   }
   return out
 }
+
+// POST /api/sessions/:id/answer body -> what the repl snippet clicks, or null when it is malformed.
+// action: allow | always | deny (approval), confirm | cancel (action confirmation), answer | cancel (question).
+// answers: one {labels, text} per question; text alone is a custom answer. text: instructions sent with a confirmation.
+export const ANSWER_ACTIONS = ['allow', 'always', 'deny', 'confirm', 'cancel', 'answer']
+const str = (v, max) => v == null || (typeof v === 'string' && v.length <= max)
+export function parseAnswer(body) {
+  const { suspensionId, action, answers, text } = body || {}
+  if (!ANSWER_ACTIONS.includes(action)) return null
+  if (suspensionId != null && !(typeof suspensionId === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(suspensionId))) return null
+  if (!str(text, 4000)) return null
+  const list = []
+  if (answers != null) {
+    if (!Array.isArray(answers) || answers.length > 10) return null
+    for (const a of answers) {
+      if (!a || typeof a !== 'object') return null
+      const labels = a.labels == null ? [] : a.labels
+      if (!Array.isArray(labels) || labels.length > 20 || labels.some((l) => typeof l !== 'string' || !l.trim() || l.length > 300)) return null
+      if (!str(a.text, 4000)) return null
+      list.push({ labels: labels.map((l) => l.trim()), text: (a.text || '').trim() })
+    }
+  }
+  if (action === 'answer' && !list.some((a) => a.labels.length || a.text)) return null
+  return { suspensionId: suspensionId || null, action, answers: list, text: (text || '').trim() }
+}
+
+// codes the answer snippet reports -> [HTTP status, message for the phone]
+export const ANSWER_ERRORS = {
+  'not-waiting': [409, 'Nothing is waiting for an answer anymore'],
+  changed: [409, 'It is asking something else now. Pull to refresh'],
+  'no-aside-ui': [502, 'Could not open Aside on the Mac'],
+  'no-button': [502, 'Could not find that button in Aside. Answer it on the Mac'],
+  'no-option': [502, 'That option is not in Aside anymore. Pull to refresh'],
+  'not-taken': [502, 'Aside did not take the answer. Answer it on the Mac'],
+  'unknown-kind': [502, 'Aside is waiting on something Pocket does not know yet. Answer it on the Mac'],
+  default: [502, 'Could not answer from the phone. Answer it on the Mac'],
+}

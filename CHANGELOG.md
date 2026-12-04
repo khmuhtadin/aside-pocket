@@ -2,6 +2,18 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-04
+
+### Fixed
+
+- Approving from the phone did not stick: the agent asked again. Pocket sent "Approve" as a new prompt with `session resume`, and a new prompt interrupts the waiting tool call ("Session interrupted by user."), so the agent retried and asked again. Answers now go through `POST /api/sessions/:id/answer`, which clicks the answer into Aside's own card on the session's task page (through `aside repl`) and checks that Aside took it.
+- Approvals, action confirmations (Confirm / Cancel before a send or post) and questions each get their own buttons: Allow / Deny, Confirm / Cancel, the question's options. Action confirmations no longer show as raw JSON. Typing in the composer of a waiting session answers it instead of interrupting it.
+- Attaching a file: the file input now sits inside a label, so a tap opens the iOS picker directly instead of a scripted `click()` on a hidden input. A 404 from an outdated bridge says to restart it.
+
+### Added
+
+- `features.answer` and `features.uploads` in `GET /api/health`. The app shows a banner when the bridge on the Mac is older than the app.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

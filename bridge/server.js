@@ -10,6 +10,7 @@ import { redeemPairCode, checkToken } from './auth.js'
 import {
   ID_RE, EFFORTS, hasValue, mapSession, mapSessionList, filterSessions,
   parseExecId, unwrapRepl, mapAgent, queuedTexts, diffSessions, transitions,
+  parseAnswer, ANSWER_ERRORS,
 } from './lib.js'
 
 const WEB_DIR = path.join(import.meta.dirname, '..', 'web')
@@ -156,6 +157,10 @@ if (box) {
 }
 console.log(JSON.stringify({ mailboxes: boxes, uid: box ? box.uid : null, results }));`
 
+// Answers a waiting session (approval, action confirmation or question) through Aside's own task page. Aside has no
+// CLI command for it, and `session resume` with text interrupts the waiting tool call, so the agent asks again.
+const REPL_ANSWER = fs.readFileSync(new URL('./repl/answer.js', import.meta.url), 'utf8')
+
 const REPL_MARK_READ = `await aside.sessions.markRead('__ID__'); console.log('true');`
 
 const REPL_PROJECTS = `console.log(JSON.stringify(aside.projects.list().map((p) => ({ id: p.id, name: p.name, color: p.color || null }))))`
@@ -258,6 +263,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
   start = start || aside.start
   const streams = new Set() // open SSE responses
   const children = new Set() // exec/resume processes that are still attached
+  const answering = new Set() // sessions an answer is being clicked into right now
   let cache = { at: 0, promise: null }
   let accountsCache = { at: 0, promise: null }
   const selectors = new Map() // "u3" -> "u3:<id of its open browser profile>", what the CLI gets as --account
@@ -417,7 +423,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
     return {
       ok: true,
       version: VERSION,
-      features: { routineRetry: config.allowRoutineRetry === true },
+      features: { routineRetry: config.allowRoutineRetry === true, answer: true, uploads: true },
       aside,
       running: sessions.filter((s) => s.status === 'running').length,
     }
@@ -744,6 +750,28 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
         if (!data) throw fail(404, 'no tab')
         res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store' })
         return res.end(Buffer.from(data, 'base64'))
+      }
+
+      // the owner's answer to what a waiting session asks, clicked into Aside's own card (see REPL_ANSWER)
+      if (req.method === 'POST' && action === 'answer') {
+        const want = parseAnswer(await readJson(req))
+        if (!want) throw fail(400, 'bad answer')
+        if (answering.has(id)) throw fail(409, 'already answering this session')
+        answering.add(id)
+        try {
+          const code = REPL_ANSWER.replace('__ID__', id).replace('__ACCT__', () => String(Number(account.slice(1))))
+            .replace('__WANT__', () => JSON.stringify(want))
+          const r = await repl(code, account)
+          if (!r || !r.ok) {
+            const e = ANSWER_ERRORS[r && r.code] || ANSWER_ERRORS.default
+            throw fail(e[0], e[1])
+          }
+        } finally {
+          answering.delete(id)
+        }
+        cache.at = 0
+        kick()
+        return sendJson(res, 200, { ok: true })
       }
 
       if (req.method === 'POST' && ['resume', 'steer', 'queue'].includes(action)) {

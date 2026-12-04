@@ -41,6 +41,7 @@ Routine runs from the last 14 days (`routineRunDays` in `config.json`) are liste
 | `GET /api/sessions?filter=running\|waiting\|done\|unread\|all&limit=100` | | `{sessions:[Session]}`, newest first, all connected accounts together. `done` includes failed and stopped. Archived sessions are never returned |
 | `GET /api/sessions/:id?limit=60` | | `{session:Session, model:string\|null, answer:string\|null, error:string\|null, question:object\|null, queued:[string], messages:[Message], more:boolean}` |
 | `POST /api/sessions` | `{prompt, effort?, account?, model?}` | `{id}`. `effort` is one of off, minimal, low, medium, high, xhigh, max (default medium). `account` defaults to `u0`. Always Guard permission |
+| `POST /api/sessions/:id/answer` | `{suspensionId?, action, answers?, text?}` | `{ok:true}` once Aside took the answer. `409` when nothing waits anymore or it waits on something else, `502` when the card could not be answered. See below |
 | `POST /api/sessions/:id/resume` `/steer` `/queue` | `{prompt}` | `{ok:true}`. `403` on a routine run session when routine retry is off |
 | `POST /api/sessions/:id/stop` `/archive` `/read` | | `{ok:true}` |
 | `POST /api/sessions/:id/pin` `/unpin` | | `{ok:true, pinned}`. Pins live in `<data dir>/pins.json` (0600), shared by every paired phone |
@@ -169,3 +170,9 @@ There is no separate endpoint. The Shortcut calls `POST /api/sessions` with `Aut
 - The model list lives in `<data dir>/models.json` and is built with `aside-pocket catalog`. An account that fails during a build keeps the list it had.
 - The pairing code comes from `aside-pocket pair`.
 - `GET /api/file` only accepts paths under the Aside folder of the Mac user that runs the bridge (`~/.aside/u/<n>/sessions/...`).
+
+## Answering a waiting session
+
+`POST /api/sessions/:id/answer` answers what the session waits on. `action` is `allow`, `always` or `deny` for an approval, `confirm` or `cancel` for an action confirmation (with `text`, `confirm` sends those instructions instead), and `answer` or `cancel` for a question. `answers` has one `{labels, text}` per question: `labels` are option labels, `text` a custom answer. `suspensionId` is the `question.suspension.id` the phone showed; when Aside waits on something else by then the answer is refused with `409`.
+
+The bridge runs `bridge/repl/answer.js` through `aside repl`: it opens the session's task page (`<Aside extension origin>/main.html#/u/<n>/tasks/<id>`) in its own tab, clicks the buttons of the card in `[data-chat-input-form]`, waits until `aside.sessions.get(id).suspension` is gone or replaced, and closes the tab. Never answer with `resume`: a new prompt interrupts the waiting tool call and the agent asks again.
