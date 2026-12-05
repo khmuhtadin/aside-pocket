@@ -285,3 +285,20 @@ Agents save images into their session folder, `~/.aside/u/<n>/sessions/<id>/`, a
 - `attachActiveBrowserTab()`, or `attachBrowserTab` on anything other than a session's own `activeTabTargetId`. The only tab the bridge opens itself is the task page in `bridge/repl/answer.js`, and it closes it again.
 - Any direct read or write under `~/.aside/`, and any daemon endpoint other than `GET /health`.
 - Logging transcript content, tool results, `systemPrompt`, memory or `listBrowserTabs()` output.
+
+## Aside 2.0: `aside.*` is gone from CLI repl sessions
+
+Aside 2.0 (daemon and CLI 2.26.1205) runs every `aside repl` from the CLI as an incognito session. Incognito sessions get no `chats` capability, and the repl's `aside` global is then cut down to `pdf` and a `sessions` view scoped to the CLI's own agent: `aside.projects`, `aside.routines` and `aside.settings` are `undefined`. Site globals (`gmail`, `googleAccounts`), `fs`, `attachBrowserTab` and screenshots still work in the repl.
+
+The daemon still serves the same data over tRPC to a `cli` client, so the bridge signs in the way the CLI does (`bridge/daemon.js`):
+
+1. `GET /auth/daemon/challenge?clientKind=cli` -> `{challenge, challengeId}`
+2. Sign `"Aside Daemon Auth v1\0" + base64decode(challenge)` with the CLI's native module (`Aside CLI.app/Contents/Resources/native/aside-native.node`, `run('cdp-sign', {challenge})`). Aside's installation key is in a keychain access group that only the signed CLI binary is entitled to; plain `node` gets `-34018 A required entitlement is not present`. The CLI is a Node single-executable app that honours `NODE_OPTIONS`, so the bridge runs `aside --version` with `NODE_OPTIONS=--require bridge/sign-helper.cjs`. The helper signs inside the CLI process, prints `{signature}` and exits before the CLI starts.
+3. `POST /auth/daemon/session {challengeId, signedChallenge}` -> `{access_token, expiresInSeconds}`
+4. `Authorization: AsideDaemonSessionToken <token>` on `GET /trpc/<procedure>?input=<json>` (queries) and `POST /trpc/<procedure>` with the JSON input (mutations). Plain JSON, no transformer; the result is in `result.data`. A 401 means sign in again.
+
+Procedures the bridge uses (`bridge/aside-api.js`); every input carries `accountId` as a number (`u3` -> 3): `sessions.list`, `sessions.get`, `sessions.messages` (whole transcript, images included; the bridge slims it and caches it per `updatedAt`), `sessions.childSessions {parentId}`, `sessions.markRead`, `sessions.update {model}`, `sessions.createAndPrompt`, `sessions.resolveSuspension {toolCallId, suspensionId, response}`, `sessions.rejectSuspension {toolCallId, suspensionId, error}`, `projects.list`, `routines.list`, `settings.get`, `settings.getAll`.
+
+Answer shapes the daemon checks: approval `{verdict: 'allow'|'deny', always}`, action confirmation `{verdict: 'confirm'|'cancel', instruction?}`, question `{answers: [{header, answer, writtenText?}]}` (the agent sees `- header: answer`). Cancelling a question is `rejectSuspension`. Suspension ids look like `ask:<toolCallId>:<n>`.
+
+Tasks started with `aside exec` are headless CLI tasks in Aside 2.0: no `ask_user_question` tool, and an approval that would ask is denied by policy. Aside's Remote Control starts tasks with `sessions.createAndPrompt` and the trigger `{type: 'user', source: 'remote'}`; those can ask. Phone tasks use that path, with `permissionMode: 'guard'` and the message `{role: 'user', content: [{type: 'text', text}], timestamp}`.

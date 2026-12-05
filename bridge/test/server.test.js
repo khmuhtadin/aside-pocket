@@ -34,9 +34,15 @@ async function fakeRun(args) {
   return { ok: false, stdout: '', stderr: 'Error: unexpected call' }
 }
 
+// fake daemon API (aside-api.js): one suspended session from the fixture
+const fixtureApi = {
+  suspended: async () => ({ suspended: JSON.parse(JSON.parse(fixture('repl-suspended.json')).run.content[0].text), runs: [] }),
+  isRoutine: async () => false,
+}
+
 async function startApp(t) {
   const dir = tmpDir()
-  const app = createApp({ dir, run: fakeRun, health: async () => ({ version: '1.0', ready: true, status: 'idle' }) })
+  const app = createApp({ dir, run: fakeRun, daemonApi: fixtureApi, health: async () => ({ version: '1.0', ready: true, status: 'idle' }) })
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
   t.after(() => app.close())
   const base = `http://127.0.0.1:${app.server.address().port}`
@@ -190,39 +196,12 @@ function fakeAside() {
     if (args[0] === 'memory' && args[1] === 'show') return ok(args.at(-1) === 'notes/a.md' ? '# A\n' : '')
     if (args[0] === 'repl') {
       const code = args.at(-1)
-      if (code.includes('settings.getAll')) {
-        const model = (modelId) => ({ provider: 'prov', modelId })
-        return ok(replOut({ default: model('default-model'), others: [model('new-model'), model('custom-model'), null] }))
-      }
-      if (code.includes('sessions.update')) return ok(replOut(true))
       if (code.includes('gmail.search')) {
         return ok(replOut({ mailboxes: [{ uid: 0, email: 'a@example.com' }, { uid: 2, email: 'b@example.com' }], uid: 2,
           results: [{ uid: 2, threadId: 'thread-f:1', subject: 'Invoice', snippet: 's', from: 'Alex', timestamp: '2026-01-01T00:00:00.000Z', unread: false }] }))
       }
-      if (code.includes('sessions.messages')) return ok(replOut({ suspension: null, messages: [{ role: 'user', text: 'hi', ts: 1 }], more: true }))
       if (code.includes('attachBrowserTab')) return ok(replOut(state.tabOpen ? Buffer.from('jpeg bytes').toString('base64') : null))
-      if (code.includes('runs: [...runs.values()]')) { // suspended root sessions + recent routine runs
-        const runs = state.withRuns && account === 'u2:q9'
-          ? [{ id: 'u2-run-session', projectId: null, title: 'Example routine', trigger: { type: 'routine', source: 'routine' }, status: 'idle', suspension: null,
-            readAt: '2026-01-01T00:00:00.000Z', createdAt: '2026-01-04T00:00:00.000Z', updatedAt: '2026-01-04T00:01:00.000Z' }]
-          : []
-        return ok(replOut({ suspended: [], runs }))
-      }
-      if (code.includes('trigger?.type')) { // "is it a routine run?", which also tells whether the account has the session
-        const id = /get\('([^']+)'\)/.exec(code)[1]
-        // u2-run-session (a routine run) and u2-sub-session (a subagent) are child sessions: in no list, only u2 has them
-        const has = { 'u0:p1': ['u0-old-session', 'u0-new-session'], 'u2:q9': ['u2-mid-session', 'u2-run-session', 'u2-sub-session'] }[account]
-        if (has.includes(id)) return ok(replOut(id === 'u2-run-session'))
-        return ok(JSON.stringify({ run: { content: [], error: 'Error: Session not found: x\n    at apply' } }))
-      }
-      if (code.includes('routines.list')) {
-        const routine = { status: 'active', rrule: null, nextRunAt: null, projectId: null, parentSessionId: 'u2-mid-session' }
-        return ok(replOut([
-          { ...routine, id: 'routine-1', name: 'Example routine', lastRunStatus: 'idle', lastRunSessionId: 'u2-run-session' },
-          { ...routine, id: 'routine-2', name: 'Never ran', lastRunStatus: null, lastRunSessionId: null },
-        ]))
-      }
-      return ok(replOut([])) // suspended sessions, projects, routines
+      return ok(replOut([])) // fs.readFile and anything else
     }
     return { ok: false, stdout: '', stderr: 'Error: unexpected call' }
   }
@@ -238,7 +217,48 @@ function fakeAside() {
     return child
   }
 
-  return { run, start, calls, state }
+  // fake daemon API (aside-api.js); every call is recorded as ['api', name, account, ...args]
+  const rec = (name, fn) => async (account, ...args) => {
+    calls.push(['api', name, account, ...args])
+    return fn(account, ...args)
+  }
+  // u2-run-session (a routine run) and u2-sub-session (a subagent) are child sessions: in no list, only u2 has them
+  const has = { u0: ['u0-old-session', 'u0-new-session'], u2: ['u2-mid-session', 'u2-run-session', 'u2-sub-session'] }
+  const api = {
+    suspended: rec('suspended', async (account) => {
+      const runs = state.withRuns && account === 'u2'
+        ? [{ id: 'u2-run-session', projectId: null, title: 'Example routine', trigger: { type: 'routine', source: 'routine' }, status: 'idle', suspension: null,
+          readAt: '2026-01-01T00:00:00.000Z', createdAt: '2026-01-04T00:00:00.000Z', updatedAt: '2026-01-04T00:01:00.000Z' }]
+        : []
+      return { suspended: [], runs }
+    }),
+    detail: rec('detail', async () => ({ suspension: null, messages: [{ role: 'user', text: 'hi', ts: 1 }], more: true })),
+    isRoutine: rec('isRoutine', async (account, id) => {
+      if (!(has[account] || []).includes(id)) throw Object.assign(new Error('Session not found'), { status: 404 })
+      return id === 'u2-run-session'
+    }),
+    markRead: rec('markRead', async () => true),
+    projects: rec('projects', async () => []),
+    routines: rec('routines', async () => {
+      const routine = { status: 'active', rrule: null, nextRunAt: null, projectId: null, parentSessionId: 'u2-mid-session' }
+      return [
+        { ...routine, id: 'routine-1', name: 'Example routine', lastRunStatus: 'idle', lastRunSessionId: 'u2-run-session' },
+        { ...routine, id: 'routine-2', name: 'Never ran', lastRunStatus: null, lastRunSessionId: null },
+      ]
+    }),
+    models: rec('models', async () => {
+      const model = (modelId) => ({ provider: 'prov', modelId })
+      return { default: model('default-model'), others: [model('new-model'), model('custom-model'), null] }
+    }),
+    setModel: rec('setModel', async () => true),
+    answer: rec('answer', async () => state.answer || { ok: true }),
+    start: rec('start', async () => {
+      if (state.startFails) throw Object.assign(new Error('daemon down'), { status: 502 })
+      return 'startedViaAside1'
+    }),
+  }
+
+  return { run, start, api, calls, state }
 }
 
 async function startFake(t, config = {}) {
@@ -246,7 +266,7 @@ async function startFake(t, config = {}) {
   const dir = tmpDir(config)
   const asideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aside-pocket-aside-'))
   t.after(() => fs.rmSync(asideDir, { recursive: true, force: true }))
-  const app = createApp({ dir, run: aside.run, start: aside.start, health: async () => null, asideDir })
+  const app = createApp({ dir, run: aside.run, start: aside.start, daemonApi: aside.api, health: async () => null, asideDir })
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve))
   t.after(() => app.close())
   const base = `http://127.0.0.1:${app.server.address().port}`
@@ -263,8 +283,10 @@ test('account selector is uN:<id of the connected profile>; an account with no o
 
   assert.equal((await get('/api/sessions')).status, 200)
   assert.equal((await get('/api/projects?account=u2')).status, 200)
-  const used = new Set(calls.filter((c) => c[0] !== 'account' && c[0] !== 'host').map((c) => c[c.indexOf('--account') + 1]))
+  const used = new Set(calls.filter((c) => c[0] !== 'account' && c[0] !== 'host' && c[0] !== 'api').map((c) => c[c.indexOf('--account') + 1]))
   assert.deepEqual([...used].sort(), ['u0:p1', 'u2:q9'])
+  const apiUsed = new Set(calls.filter((c) => c[0] === 'api').map((c) => c[2]))
+  assert.deepEqual([...apiUsed].sort(), ['u0', 'u2'])
 
   for (const url of ['/api/projects?account=u1', '/api/routines?account=u1', '/api/models?account=u1', '/api/projects?account=u7']) {
     const res = await get(url)
@@ -304,11 +326,16 @@ test('model validation', async (t) => {
     assert.equal((await post('/api/sessions/u0-new-session/model', { model })).status, 400, JSON.stringify(model))
   }
   assert.equal((await post('/api/sessions/u0-new-session/model', {})).status, 400)
-  assert.ok(!calls.some((c) => c[0] === 'exec' || String(c.at(-1)).includes('sessions.update')))
+  assert.ok(!calls.some((c) => c[0] === 'exec' || c[1] === 'setModel' || c[1] === 'start'))
 })
 
 test('a session starts on the picked account and model', async (t) => {
-  const { post, calls } = await startFake(t)
+  const { post, calls, state } = await startFake(t)
+  assert.deepEqual(await (await post('/api/sessions', { prompt: 'hi', effort: 'low', account: 'u2', model: 'prov/some-model:v1' })).json(), { id: 'startedViaAside1' })
+  assert.deepEqual(calls.find((c) => c[1] === 'start'), ['api', 'start', 'u2', { prompt: 'hi', effort: 'low', model: 'prov/some-model:v1' }])
+  assert.ok(!calls.some((c) => c[0] === 'exec'))
+
+  state.startFails = true // Aside's own start failed: the bridge falls back to `aside exec`
   const res = await post('/api/sessions', { prompt: 'hi', effort: 'low', account: 'u2', model: 'prov/some-model:v1' })
   assert.deepEqual(await res.json(), { id: 'startedSession01' })
   assert.deepEqual(calls.find((c) => c[0] === 'exec'),
@@ -322,9 +349,8 @@ test('a session starts on the picked account and model', async (t) => {
 test('changing the model of a session keeps its other model settings', async (t) => {
   const { post, calls } = await startFake(t)
   assert.deepEqual(await (await post('/api/sessions/u2-mid-session/model', { model: 'other/big-model' })).json(), { ok: true })
-  const call = calls.find((c) => String(c.at(-1)).includes('sessions.update'))
-  assert.equal(call[2], 'u2:q9')
-  assert.ok(call.at(-1).includes(`update('u2-mid-session', { model: {"provider":"other","modelId":"big-model","thinkingLevel":"low","fastMode":false} })`))
+  const call = calls.find((c) => c[1] === 'setModel')
+  assert.deepEqual(call, ['api', 'setModel', 'u2', 'u2-mid-session', { provider: 'other', modelId: 'big-model', thinkingLevel: 'low', fastMode: false }])
   assert.equal((await post('/api/sessions/unknownSession01/model', { model: 'other/big-model' })).status, 404)
 })
 
@@ -395,8 +421,8 @@ test('detail: limit is passed to the repl (default 60, max 600) and more is retu
   assert.deepEqual(body.messages, [{ role: 'user', text: 'hi', ts: 1 }])
   assert.equal((await get('/api/sessions/u0-new-session?limit=200')).status, 200)
   assert.equal((await get('/api/sessions/u0-new-session?limit=5000')).status, 200)
-  const limits = calls.filter((c) => String(c.at(-1)).includes('sessions.messages')).map((c) => /limit = (\d+);/.exec(c.at(-1))[1])
-  assert.deepEqual(limits, ['60', '200', '600'])
+  const limits = calls.filter((c) => c[1] === 'detail').map((c) => c[4])
+  assert.deepEqual(limits, [60, 200, 600])
   for (const bad of ['0', '-1', '1.5', 'abc', '1;x']) assert.equal((await get('/api/sessions/u0-new-session?limit=' + bad)).status, 400, bad)
 })
 
@@ -406,9 +432,9 @@ test('a child session that is in no list is found by asking each account', async
   assert.equal(res.status, 200)
   assert.equal((await res.json()).session.account, 'u2')
   assert.deepEqual(await (await post('/api/sessions/u2-run-session/read')).json(), { ok: true })
-  assert.equal(calls.find((c) => String(c.at(-1)).includes('markRead'))[2], 'u2:q9')
-  const asked = calls.filter((c) => String(c.at(-1)).includes('trigger?.type')).map((c) => c[2])
-  assert.deepEqual([...new Set(asked)].sort(), ['u0:p1', 'u2:q9']) // only connected accounts
+  assert.equal(calls.find((c) => c[1] === 'markRead')[2], 'u2')
+  const asked = calls.filter((c) => c[1] === 'isRoutine').map((c) => c[2])
+  assert.deepEqual([...new Set(asked)].sort(), ['u0', 'u2']) // only connected accounts
   for (const url of ['/api/sessions/unknownSession01', '/api/sessions/unknownSession01/screenshot']) {
     const miss = await get(url)
     assert.equal(miss.status, 404)

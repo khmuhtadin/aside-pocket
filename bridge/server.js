@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { createCli, ensureSavedSessions } from './cli.js'
+import { createDaemon, cliSigner } from './daemon.js'
+import { createAsideApi } from './aside-api.js'
 import { DATA_DIR, loadConfig } from './config.js'
 import { redeemPairCode, checkToken } from './auth.js'
 import {
@@ -28,99 +30,6 @@ const TYPES = {
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2',
 }
-
-// Fixed repl snippets. __ID__ is replaced with a session id that already passed ID_RE.
-// suspension of every root session (paged: list() gives at most 200) and the recent routine runs,
-// which are child sessions and so in neither session list
-const REPL_SUSPENDED = `
-const has = (v) => Boolean(v) && (typeof v !== 'object' || Object.keys(v).length > 0);
-const roots = [];
-for (let cursor = 0; ; cursor += 200) {
-  const page = aside.sessions.list({ limit: 200, cursor });
-  roots.push(...page);
-  if (page.length < 200 || cursor > 5000) break;
-}
-const since = Date.now() - __RUN_DAYS__ * 86400000;
-const runs = new Map();
-for (const r of aside.routines.list({ limit: 200 })) {
-  if (!r.parentSessionId) continue;
-  let kids = [];
-  try { kids = aside.sessions.childSessions(r.parentSessionId); } catch {}
-  for (const k of kids) {
-    if (k.routineId !== r.id || new Date(k.updatedAt).getTime() < since) continue;
-    runs.set(k.id, { id: k.id, projectId: k.projectId ?? null, title: k.title || r.name, trigger: { ...(k.trigger || {}), type: 'routine', source: 'routine' },
-      status: k.status, suspension: k.suspension ?? null, readAt: k.readAt, createdAt: new Date(k.createdAt).toISOString(), updatedAt: new Date(k.updatedAt).toISOString() });
-  }
-}
-console.log(JSON.stringify({
-  suspended: roots.filter((s) => has(s.suspension)).map((s) => ({ id: s.id, suspension: s.suspension })),
-  runs: [...runs.values()],
-}));`
-
-const REPL_DETAIL = `
-const id = '__ID__', limit = __LIMIT__;
-// newest first, 200 per call is the most Aside gives; about 2.5 raw messages make one shown message
-let raw = [], page;
-do {
-  page = await aside.sessions.messages(id, { limit: 200, order: 'desc', offset: raw.length });
-  raw = raw.concat(page);
-  // limit counts what the thread shows as text (user and assistant messages), not tool steps
-} while (page.length === 200 && raw.filter((m) => m.role === 'user' || m.role === 'steering' || m.role === 'assistant').length < limit * 2 + 2);
-const unread = page.length === 200 && (await aside.sessions.messages(id, { limit: 1, order: 'desc', offset: raw.length })).length > 0;
-raw.reverse();
-const failed = new Set(raw.filter((m) => m.role === 'toolResult' && m.isError).map((m) => m.toolCallId));
-const text = (c) => String(typeof c === 'string' ? c : c.filter((p) => p.type === 'text').map((p) => p.text).join('\\n')).slice(0, 40000);
-const out = [];
-for (const m of raw) {
-  if (m.role === 'user' || m.role === 'steering') {
-    // a steer is stored twice (as steering and as user); show it once
-    const last = out[out.length - 1];
-    const t = text(m.content);
-    if (t && !(last && last.role === 'user' && last.text === t)) out.push({ role: 'user', text: t, ts: m.timestamp });
-  }
-  if (m.role === 'assistant') {
-    if (text(m.content)) out.push({ role: 'assistant', text: text(m.content), ts: m.timestamp });
-    for (const p of m.content) {
-      if (p.type !== 'toolCall') continue;
-      const title = String(p.arguments?.title || p.name).slice(0, 200);
-      out.push({ role: 'tool', text: title, tool: { id: p.id, name: p.name, title, isError: failed.has(p.id) }, ts: m.timestamp });
-    }
-  }
-}
-// keep the last \`limit\` text messages plus the tool steps between them
-let start = out.length, n = 0;
-while (start > 0 && n < limit) { start--; if (out[start].role !== 'tool') n++; }
-while (start > 0 && out[start - 1].role === 'tool') start--;
-// subagents this session started: who they are, how far they got, and the model their last reply came from
-const hasV = (v) => Boolean(v) && (typeof v !== 'object' || Object.keys(v).length > 0);
-const agents = [];
-let kids = [];
-try { kids = aside.sessions.childSessions(id).filter((k) => k.trigger?.type === 'subagent'); } catch {}
-kids.sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-for (const k of kids.slice(-30)) {
-  let model = null, summary = null;
-  try {
-    const tail = await aside.sessions.messages(k.id, { limit: 30, order: 'desc' });
-    const a = tail.find((m) => m.role === 'assistant' && m.model);
-    if (a) model = (a.provider ? a.provider + '/' : '') + a.model;
-    // the agent's latest words, shown under its title like in Aside
-    for (const m of tail) {
-      if (m.role !== 'assistant') continue;
-      // plain words, like Aside's strip-markdown (this is a template literal: every regex backslash is doubled)
-      const t = text(m.content).replace(/<\\/?citation\\b[^>]*>/g, '').replace(/\\[([^\\]]*)\\]\\([^)]*\\)/g, '$1').replace(/:?-{3,}:?/g, ' ').replace(/[*#>|\x60]+/g, ' ').replace(/\\s+/g, ' ').trim();
-      if (t) { summary = t.slice(0, 300); break; }
-    }
-  } catch {}
-  agents.push({
-    id: k.id, title: String(k.title || k.trigger.label || 'Subagent').replace(/^Subagent: /, '').slice(0, 200),
-    profile: k.trigger.profile || null, toolCallId: k.trigger.toolCallId || null, status: k.status, suspended: hasV(k.suspension), model, summary,
-    createdAt: new Date(k.createdAt).toISOString(), updatedAt: new Date(k.updatedAt).toISOString(),
-  });
-}
-console.log(JSON.stringify({ suspension: aside.sessions.get(id).suspension ?? null, messages: out.slice(start), more: unread || start > 0, agents }));`
-
-// is the session a routine run? Throws "Session not found" for an id the account does not have
-const REPL_IS_ROUTINE = `console.log(JSON.stringify(aside.sessions.get('__ID__').trigger?.type === 'routine'));`
 
 // JPEG of the tab a session's agent is using. __TARGET__ is a JSON string that passed TARGET_RE. null = tab is gone.
 // The screenshot is always at device pixels; only the quality can be lowered.
@@ -157,38 +66,10 @@ if (box) {
 }
 console.log(JSON.stringify({ mailboxes: boxes, uid: box ? box.uid : null, results }));`
 
-// Answers a waiting session (approval, action confirmation or question) through Aside's own task page. Aside has no
-// CLI command for it, and `session resume` with text interrupts the waiting tool call, so the agent asks again.
-const REPL_ANSWER = fs.readFileSync(new URL('./repl/answer.js', import.meta.url), 'utf8')
-
-const REPL_MARK_READ = `await aside.sessions.markRead('__ID__'); console.log('true');`
-
-const REPL_PROJECTS = `console.log(JSON.stringify(aside.projects.list().map((p) => ({ id: p.id, name: p.name, color: p.color || null }))))`
-
-// models named in the account's Aside settings (read-only)
-const REPL_MODELS = `
-const st = aside.settings.getAll();
-console.log(JSON.stringify({ default: st.defaultModel, others: [...Object.values(st.modelCategories || {}), ...(st.customModels || [])] }));`
-
-// __MODEL__ is JSON built by the bridge from a validated provider/model pair. Only the model is changed.
-const REPL_SET_MODEL = `await aside.sessions.update('__ID__', { model: __MODEL__ }); console.log('true');`
-
 const WAIT = '5s' // how long `exec` and `session resume` stay attached to a turn
 
 const MODEL_RE = /^([A-Za-z0-9._-]{1,40})\/([A-Za-z0-9._:-]{1,80})$/
 const parseModel = (model) => (typeof model === 'string' ? MODEL_RE.exec(model) : null) // -> [, provider, modelId] or null
-
-const REPL_ROUTINES = `
-// a routine run is a child session of the routine's parent session
-console.log(JSON.stringify(aside.routines.list({ limit: 50 }).map((r) => {
-  const runs = r.parentSessionId ? aside.sessions.childSessions(r.parentSessionId).filter((k) => k.routineId === r.id) : [];
-  const last = runs.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))[0];
-  return {
-    id: r.id, name: r.name, status: r.status, rrule: r.rrule ?? null, nextRunAt: r.nextRunAt ?? null,
-    lastRunStatus: r.lastRunStatus ?? null, projectId: r.projectId ?? null, parentSessionId: r.parentSessionId ?? null,
-    lastRunSessionId: last ? last.id : null,
-  };
-})));`
 
 function fail(status, message) {
   return Object.assign(new Error(message), { status })
@@ -256,9 +137,11 @@ export function safeName(name) {
   return base.slice(0, 120 - ext.length).replace(/\.$/, '') + (dot > 0 && base.length > 120 ? ext : '')
 }
 
-export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, asideDir = path.join(os.homedir(), '.aside') } = {}) {
+export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, asideDir = path.join(os.homedir(), '.aside'), daemonApi = null } = {}) {
   const config = loadConfig(dir)
   const aside = createCli(config.asideCli)
+  // Aside 2.0: aside.sessions/projects/routines/settings are gone from CLI repl sessions, so these go to the daemon
+  const asideApi = daemonApi || createAsideApi(createDaemon({ sign: cliSigner({ cliPath: config.asideCli }) }))
   run = run || aside.run
   start = start || aside.start
   const streams = new Set() // open SSE responses
@@ -333,7 +216,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
     const runDays = Number.isInteger(config.routineRunDays) ? config.routineRunDays : 14
     const [list, extra] = await Promise.all([
       cliJson(['session', 'list', '--account', sel(account), '--json']),
-      repl(REPL_SUSPENDED.replace('__RUN_DAYS__', String(runDays)), account),
+      asideApi.suspended(account, runDays),
     ])
     return mapSessionList(list, extra).map((s) => ({ ...s, account }))
   }
@@ -389,7 +272,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
     const hit = modelsCache.get(account)
     if (hit && Date.now() - hit.at < 600000) return hit.promise
     const promise = (async () => {
-      const [settings, sessions] = await Promise.all([repl(REPL_MODELS, account), getSessions()])
+      const [settings, sessions] = await Promise.all([asideApi.models(account), getSessions()])
       const recent = sessions.filter((s) => s.account === account).slice(0, 15)
       const used = await Promise.all(recent.map((s) =>
         cliJson(['session', 'inspect', s.id, '--account', sel(account), '--json']).then((j) => j.session.model, () => null)))
@@ -413,7 +296,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
     if (listed) return listed.account
     // routine runs, other child sessions and sessions newer than the cached list: ask every connected account
     const accounts = (await getAccounts()).filter((a) => a.connected)
-    const has = await Promise.all(accounts.map((a) => repl(REPL_IS_ROUTINE.replace('__ID__', id), a.id).then(() => true, () => false)))
+    const has = await Promise.all(accounts.map((a) => asideApi.isRoutine(a.id, id).then(() => true, () => false)))
     if (!has.includes(true)) throw fail(404, 'Session not found')
     return accounts[has.indexOf(true)].id
   }
@@ -433,7 +316,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
     const account = await accountOf(id)
     const [inspect, extra] = await Promise.all([
       cliJson(['session', 'inspect', id, '--account', sel(account), '--json']),
-      repl(REPL_DETAIL.replace('__ID__', id).replace('__LIMIT__', limit), account),
+      asideApi.detail(account, id, Number(limit)),
     ])
     const toolQuestion = inspect.session.toolState?.question
     const waiting = hasValue(extra.suspension) || hasValue(toolQuestion)
@@ -606,7 +489,12 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
       if (model != null && !parseModel(model)) throw fail(400, 'bad model')
       if (typeof prompt !== 'string' || !prompt.trim()) throw fail(400, 'prompt is required')
       if (!EFFORTS.includes(effort)) throw fail(400, 'bad effort')
-      const id = await startSession(prompt, effort, await checkAccount(account), model)
+      const acct = await checkAccount(account)
+      // through the daemon so the task can ask and wait for approvals; `aside exec` only if that fails
+      const id = await asideApi.start(acct, { prompt, effort, model }).catch((e) => {
+        console.error(`start through Aside failed, using aside exec: ${e.message}`)
+        return startSession(prompt, effort, acct, model)
+      })
       kick()
       return sendJson(res, 200, { id })
     }
@@ -660,8 +548,8 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
     }
     if (route === 'GET /api/projects' || route === 'GET /api/routines') {
       const account = await checkAccount(url.searchParams.get('account') || 'u0')
-      if (route === 'GET /api/projects') return sendJson(res, 200, { projects: await repl(REPL_PROJECTS, account) })
-      const routines = await repl(REPL_ROUTINES, account)
+      if (route === 'GET /api/projects') return sendJson(res, 200, { projects: await asideApi.projects(account) })
+      const routines = await asideApi.routines(account)
       // why the last run failed, for the routines that failed; and, when Retry is allowed, the permission mode a retry would run with
       const retry = config.allowRoutineRetry === true
       await Promise.all(routines.map(async (r) => {
@@ -752,16 +640,14 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
         return res.end(Buffer.from(data, 'base64'))
       }
 
-      // the owner's answer to what a waiting session asks, clicked into Aside's own card (see REPL_ANSWER)
+      // the owner's answer to what a waiting session asks, sent with Aside's own answer call (aside-api.js answer)
       if (req.method === 'POST' && action === 'answer') {
         const want = parseAnswer(await readJson(req))
         if (!want) throw fail(400, 'bad answer')
         if (answering.has(id)) throw fail(409, 'already answering this session')
         answering.add(id)
         try {
-          const code = REPL_ANSWER.replace('__ID__', id).replace('__ACCT__', () => String(Number(account.slice(1))))
-            .replace('__WANT__', () => JSON.stringify(want))
-          const r = await repl(code, account)
+          const r = await asideApi.answer(account, id, want)
           if (!r || !r.ok) {
             const e = ANSWER_ERRORS[r && r.code] || ANSWER_ERRORS.default
             throw fail(e[0], e[1])
@@ -776,7 +662,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
 
       if (req.method === 'POST' && ['resume', 'steer', 'queue'].includes(action)) {
         // a routine run keeps the routine's permission mode, which may be full access
-        if (config.allowRoutineRetry !== true && await repl(REPL_IS_ROUTINE.replace('__ID__', id), account)) {
+        if (config.allowRoutineRetry !== true && await asideApi.isRoutine(account, id)) {
           throw fail(403, 'routine retry is disabled')
         }
         const { prompt } = await readJson(req)
@@ -798,7 +684,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
         if (!m) throw fail(400, 'bad model')
         const { session } = await cliJson(['session', 'inspect', id, '--account', sel(account), '--json'])
         const model = { ...session.model, provider: m[1], modelId: m[2] }
-        await repl(REPL_SET_MODEL.replace('__ID__', id).replace('__MODEL__', JSON.stringify(model)), account)
+        await asideApi.setModel(account, id, model)
         return sendJson(res, 200, { ok: true })
       }
 
@@ -812,7 +698,7 @@ export function createApp({ dir = DATA_DIR, run, start, health = daemonHealth, a
       }
 
       if (req.method === 'POST' && action === 'read') {
-        await repl(REPL_MARK_READ.replace('__ID__', id), account)
+        await asideApi.markRead(account, id)
         kick()
         return sendJson(res, 200, { ok: true })
       }

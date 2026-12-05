@@ -126,7 +126,7 @@ const str = (v, max) => v == null || (typeof v === 'string' && v.length <= max)
 export function parseAnswer(body) {
   const { suspensionId, action, answers, text } = body || {}
   if (!ANSWER_ACTIONS.includes(action)) return null
-  if (suspensionId != null && !(typeof suspensionId === 'string' && /^[A-Za-z0-9-]{1,80}$/.test(suspensionId))) return null
+  if (suspensionId != null && !(typeof suspensionId === 'string' && /^[A-Za-z0-9:_-]{1,200}$/.test(suspensionId))) return null
   if (!str(text, 4000)) return null
   const list = []
   if (answers != null) {

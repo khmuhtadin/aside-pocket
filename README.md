@@ -5,10 +5,10 @@
 
 ![Aside Pocket on an iPhone: the inbox, a finished thread and the new task screen](docs/images/hero.png)
 
-Aside Pocket lets you watch and steer your Aside Browser agent sessions from your iPhone. A small Node bridge on your Mac wraps the official Aside CLI and serves a web app to the phone over Tailscale.
+Aside Pocket lets you watch and steer your Aside Browser agent sessions from your iPhone. A small Node bridge on your Mac wraps the official Aside CLI (and, since Aside 2.0, Aside's local daemon, which it signs in to the way the CLI does) and serves a web app to the phone over Tailscale.
 
 ```
-iPhone PWA  --HTTPS over Tailscale-->  bridge on 127.0.0.1 (Node)  -->  Aside CLI  -->  Aside
+iPhone PWA  --HTTPS over Tailscale-->  bridge on 127.0.0.1 (Node)  -->  Aside CLI / Aside daemon  -->  Aside
 ```
 
 The agents keep running in Aside on the Mac. The phone shows what they do and sends them prompts.
@@ -123,8 +123,8 @@ The Shortcut holds the token. Keep the Shortcut private and do not share it.
 - The phone gets the token by pairing. A pairing code is 6 digits, works once, expires after 5 minutes, and is dropped after 5 wrong attempts. Only its hash is stored.
 - A task started from the phone always runs with Aside's Guard permission. The bridge never passes full access.
 - A reply to an existing session continues that session, so it keeps whatever permission mode the session already has. The same holds for routine Retry, which is why it is off by default.
-- The bridge can start sessions, send prompts to them, stop and archive them, mark them read, change a session's model, read transcripts and memory, take a screenshot of the agent's own tab, and read image files inside Aside's session folders.
-- The bridge cannot delete sessions, raise a permission mode, change Aside settings, create or edit routines, read other files, or show your own tabs. It talks to Aside only through the CLI.
+- The bridge can start sessions, send prompts to them, answer what they ask (questions, approvals, action confirmations), stop and archive them, mark them read, change a session's model, read transcripts and memory, take a screenshot of the agent's own tab, and read image files inside Aside's session folders.
+- The bridge cannot delete sessions, raise a permission mode, change Aside settings, create or edit routines, read other files, or show your own tabs. It talks to Aside through the CLI and through Aside's local daemon on `127.0.0.1:21420`. For the daemon it signs in as a CLI client: the daemon's challenge is signed inside the Aside CLI binary (the only program allowed to use Aside's installation key), through a small preload script (`bridge/sign-helper.cjs`). The bridge never reads the key itself.
 - The token, the push keys and the config stay in `~/.aside-pocket` (directory mode 0700, files 0600). Nothing secret is in this repository.
 - Push notifications carry the session title and the first 120 characters of the answer. They are encrypted for your phone (Web Push) and pass through Apple's push service.
 - Any process running as you on the Mac can reach `127.0.0.1` directly and set the login header itself. It still needs the token. The bridge does not protect you from software already running under your account.
@@ -133,11 +133,11 @@ To report a vulnerability see [SECURITY.md](SECURITY.md).
 
 ## Limits and known issues
 
-- It depends on the Aside CLI and on details the CLI does not document. An Aside update can break it. Tested with Aside 1.26.x.
+- It depends on the Aside CLI and on Aside's local daemon API, neither of which is a documented public API. An Aside update can break it. Tested with Aside 2.26.1205 (Aside 2.0).
 - macOS only. The phone side is built and tested for iPhone.
 - The Mac must be awake. The bridge keeps it from idle sleep while a session runs, and only then. A closed lid still sleeps.
-- Tasks started from the phone are unattended. Aside gives them no way to ask you a question, so they never wait for approval. A denied action fails instead.
-- The Approvals tab lists sessions that wait for you. Those can only be sessions started in Aside itself or by a routine. A reply from the phone is sent with `session resume`. I have not been able to verify that against a live pending approval, so it may not answer the approval.
+- Tasks started from the phone start the way Aside's own Remote Control starts them, so they can ask you a question and wait for an approval. If that fails, the bridge falls back to `aside exec`; such a task (like any CLI task in Aside 2.0) cannot ask, and actions that need approval are denied.
+- The Approvals tab lists sessions that wait for you. Your answer is sent with Aside's own answer call, the one its question and approval cards use. Answering a question was tested live; Allow / Deny and Confirm / Cancel use the same call with the answer shapes Aside checks, but were not tried against a live request yet.
 - Aside has no command that lists models. `aside-pocket catalog` reads the names from Aside's own model menu and keeps the ids Aside accepts, so it may miss entries. You can always type a model id (`provider/modelId`). Run `catalog` again after an Aside update or after connecting a provider. It starts one small helper task per profile and archives it.
 - Routines are read-only. You cannot create, edit, pause or start one from the phone.
 - A profile only works while its browser profile is open in Aside on the Mac.

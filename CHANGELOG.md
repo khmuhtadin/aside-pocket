@@ -2,6 +2,18 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-05
+
+### Fixed
+
+- Aside 2.0 broke the inbox, threads, projects, routines, models, mark read, model changes and answers (`cannot read property 'list' of undefined`). Aside 2.0 runs every `aside repl` from the CLI as an incognito session, and those no longer get `aside.sessions` / `aside.projects` / `aside.routines` / `aside.settings`. The bridge now asks Aside's local daemon for that data. It signs in as a CLI client: the daemon's challenge is signed inside the Aside CLI binary through `bridge/sign-helper.cjs`, since only that binary may use Aside's installation key.
+- Tasks started from the phone could not ask anything: in Aside 2.0 a task started with `aside exec` is a headless CLI task with no question tool, and its approvals are denied. Phone tasks now start like Aside's Remote Control tasks (`sessions.createAndPrompt`, Guard permission), so they can ask and wait for you. `aside exec` stays as a fallback.
+- Answers (approval, action confirmation, question) go through Aside's own answer call instead of clicking the card on the task page; cancelling a question rejects it. Aside 2.0 question ids (`ask:<toolCallId>:<n>`) are accepted.
+
+### Removed
+
+- `bridge/repl/answer.js` (the click-through answer snippet).
+
 ## [0.4.0] - 2026-12-04
 
 ### Fixed
